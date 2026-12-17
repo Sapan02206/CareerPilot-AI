@@ -51,27 +51,54 @@ class ResumeParser:
         return text
     
     @staticmethod
-    def clean_text(text: str) -> str:
+    def clean_text(text: str, preserve_newlines: bool = True) -> str:
         """
         Clean and normalize extracted text
         
         Args:
             text: Raw extracted text
+            preserve_newlines: Whether to preserve line structure for section/job extraction
             
         Returns:
             Cleaned text
         """
-        # Remove extra whitespace
-        text = re.sub(r'\s+', ' ', text)
-        
-        # Remove special characters but keep alphanumeric, common punctuation,
-        # and @ (required for email address detection by ATS scorer)
-        text = re.sub(r'[^\w\s\.\,\-\+\#\/\@]', '', text)
-        
-        # Normalize line breaks
-        text = text.replace('\n', ' ')
-        
-        return text.strip()
+        if not text:
+            return ""
+
+        # Normalize Unicode dashes/minus to ASCII hyphen for consistent date & range parsing
+        text = re.sub(r'[\u2013\u2014\u2212]', '-', text)
+
+        # Normalize common PDF/DOCX/Markdown line-start bullet markers to '- '
+        text = re.sub(r'(?m)^[ \t]*(?:[•·▪◦‣⦾⦿●○■□►▸➤➢]+|\*)[ \t]+', '- ', text)
+        text = re.sub(r'(?m)^[ \t]*[•·▪◦‣⦾⦿●○■□►▸➤➢]+[ \t]*', '- ', text)
+        # Replace any remaining inline bullet symbols with spaces so adjacent words do not merge
+        text = re.sub(r'[•·▪◦‣⦾⦿●○■□►▸➤➢]+', ' ', text)
+
+        # Remove special characters but keep alphanumeric, whitespace (including \n),
+        # common punctuation (.,-+/#@:()&), and preserve line structure
+        text = re.sub(r'[^\w\s\.\,\-\+\#\/\@\:\(\)\&]', '', text)
+
+        if preserve_newlines:
+            # Normalize carriage returns and horizontal whitespace on each line
+            text = text.replace('\r', '')
+            text = re.sub(r'[ \t\f\v]+', ' ', text)
+            lines = [line.strip() for line in text.split('\n')]
+            # Collapse excessive empty lines (more than 1 consecutive empty line)
+            cleaned_lines = []
+            empty_count = 0
+            for line in lines:
+                if not line:
+                    empty_count += 1
+                    if empty_count <= 1:
+                        cleaned_lines.append('')
+                else:
+                    empty_count = 0
+                    cleaned_lines.append(line)
+            return '\n'.join(cleaned_lines).strip()
+        else:
+            text = re.sub(r'\s+', ' ', text)
+            text = text.replace('\n', ' ')
+            return text.strip()
     
     @staticmethod
     def extract_sections(text: str) -> dict:

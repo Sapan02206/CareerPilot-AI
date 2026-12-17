@@ -1,8 +1,9 @@
 """
 Skill Extractor Module - Enhanced with Experience Extraction
-VERSION: 2.1.0 (Hybrid - Narrative + Structured)
+VERSION: 2.2.0 (Hybrid - Section-Aware + Narrative + Structured)
 
 VERSION HISTORY:
+- v2.2.0: Added section-aware experience extraction & strict non-employment filtering (Fix 4)
 - v2.1.0: Added hybrid extraction (narrative + structured dates)
 - v2.0.0: Initial experience integration
 
@@ -16,6 +17,7 @@ INTEGRATION NOTES:
 import json
 import re
 from typing import List, Set, Dict, Optional
+from datetime import datetime
 
 # Import experience extractor for integration
 from modules.experience_extractor import ExperienceExtractor
@@ -203,16 +205,18 @@ class SkillExtractor:
     # NEW METHOD (v2.0.0): Enhanced Skill Extraction with Experience
     # ========================================================================
     
-    def extract_skills_with_experience(self, text: str, start_date: Optional[str] = None, 
-                                      end_date: Optional[str] = None) -> List[Dict]:
+    def extract_skills_with_experience(self, text: str, start_date: Optional[str] = None,
+                                      end_date: Optional[str] = None,
+                                      reference_date: Optional[datetime] = None) -> List[Dict]:
         """
         Extract skills with experience data from resume text
         
         This is the enhanced version that includes years of experience,
         confidence scores, and context for each skill.
         
-        VERSION: 2.1.0 (Hybrid - Narrative + Structured)
+        VERSION: 2.2.0 (Hybrid - Section-Aware + Narrative + Structured)
         ENHANCEMENTS:
+        - v2.2.0: Added section-aware experience extraction with discrete month intervals (Fix 4)
         - v2.1.0: Added hybrid extraction (narrative + structured dates)
         - v2.0.0: Initial experience integration
         
@@ -225,6 +229,7 @@ class SkillExtractor:
             text: Cleaned resume text
             start_date: Optional start date for structured extraction (e.g., "2020-01-01")
             end_date: Optional end date for structured extraction (e.g., "2024-01-01")
+            reference_date: Optional reference date for dynamic duration calculations
             
         Returns:
             List of dictionaries with enriched skill data:
@@ -262,22 +267,68 @@ class SkillExtractor:
         # Step 2: Categorize skills
         categorized = self.categorize_skills(basic_skills)
         
-        # Step 3: Extract experience for each skill using hybrid approach
+        # Step 3: Restrict extraction to qualifying employment/summary sections when headers exist
+        exp_secs, summary_secs, has_headers = self.experience_extractor.extract_qualifying_sections(text)
+        skill_variations = self.skills_data.get('skill_variations')
+
+        if has_headers:
+            section_experiences = self.experience_extractor.extract_experience_from_sections(
+                text,
+                basic_skills,
+                reference_date=reference_date,
+                skill_variations=skill_variations
+            )
+            qualifying_narrative_text = "\n".join(exp_secs + summary_secs)
+            allow_narrative_date_range = False
+            require_concise_date_range = False
+        else:
+            # Headerless resume/snippet: extract structured headerless employment entries safely
+            section_experiences = self.experience_extractor.extract_experience_from_headerless_entries(
+                text,
+                basic_skills,
+                reference_date=reference_date,
+                skill_variations=skill_variations
+            )
+            qualifying_narrative_text = text
+            allow_narrative_date_range = True
+            require_concise_date_range = True
+
+        # Step 4: Extract experience for each skill using hybrid approach
         enriched_skills = []
-        
+
         for skill in basic_skills:
             # Determine category
             if skill in categorized['soft']:
                 category = 'soft'
             else:
                 category = 'technical'
-            
-            # Extract experience data using hybrid method (v2.1.0)
-            # Tries narrative first, falls back to structured dates if provided
-            experience_data = self.experience_extractor.extract_experience_hybrid(
-                text, skill, start_date, end_date
-            )
-            
+
+            # Check section-based or headerless employment experience
+            section_exp = section_experiences.get(skill)
+
+            # Check narrative / structured date extraction on qualifying text only (no seniority inference)
+            if qualifying_narrative_text or (start_date and end_date):
+                narrative_exp = self.experience_extractor.extract_experience_hybrid(
+                    qualifying_narrative_text,
+                    skill,
+                    start_date,
+                    end_date,
+                    reference_date=reference_date,
+                    include_seniority=False,
+                    allow_date_range=allow_narrative_date_range,
+                    require_concise_date_range=require_concise_date_range
+                )
+            else:
+                narrative_exp = None
+
+            # Combine: choose highest quantified years if both are present
+            if section_exp and narrative_exp:
+                experience_data = section_exp if section_exp['years'] >= narrative_exp['years'] else narrative_exp
+            elif section_exp:
+                experience_data = section_exp
+            else:
+                experience_data = narrative_exp
+
             # Build enriched skill object
             skill_obj = {
                 'skill': skill,
