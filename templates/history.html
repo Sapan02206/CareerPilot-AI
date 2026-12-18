@@ -1,100 +1,126 @@
-<!DOCTYPE html>
-<html lang="en">
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Analysis History - AI Resume Analyzer</title>
-    <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/css/bootstrap.min.css" rel="stylesheet">
-    <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/bootstrap-icons@1.11.0/font/bootstrap-icons.css">
-    <link rel="stylesheet" href="{{ url_for('static', filename='css/style.css') }}">
-</head>
-<body>
-    <nav class="navbar navbar-dark bg-primary">
-        <div class="container">
-            <a href="/" class="navbar-brand">
-                <i class="bi bi-file-earmark-text"></i> AI Resume Analyzer
-            </a>
-            <div>
-                <a href="/" class="btn btn-outline-light btn-sm me-2">
-                    <i class="bi bi-upload"></i> New Analysis
-                </a>
-                <a href="/demo" class="btn btn-outline-light btn-sm">
-                    <i class="bi bi-database"></i> Demo
-                </a>
+{% extends "base.html" %}
+{% set active_page = 'history' %}
+
+{% block title %}Resume History — CareerPilot AI{% endblock %}
+
+{% block content %}
+<div class="cp-container">
+    <div class="cp-page-header">
+        <div>
+            <div class="cp-eyebrow">
+                <i class="bi bi-clock-history"></i> Historical Records
             </div>
+            <h1 class="cp-page-title">Resume Analysis History</h1>
+            <p class="cp-page-desc">
+                Saved evaluations, target roles, and skill-match summaries across analyses.
+            </p>
         </div>
-    </nav>
-
-    <div class="container mt-5">
-        <div class="row">
-            <div class="col-12">
-                <h2 class="mb-4">
-                    <i class="bi bi-clock-history text-primary"></i> Analysis History
-                </h2>
-
-                {% if resumes %}
-                <div class="table-responsive">
-                    <table class="table table-hover">
-                        <thead class="table-light">
-                            <tr>
-                                <th>Date</th>
-                                <th>Filename</th>
-                                <th>Job Role</th>
-                                <th>Match Score</th>
-                                <th>Matched Skills</th>
-                                <th>Missing Skills</th>
-                            </tr>
-                        </thead>
-                        <tbody>
-                            {% for resume in resumes %}
-                            <tr>
-                                <td>{{ resume.created_at.strftime('%Y-%m-%d %H:%M') if resume.created_at else 'N/A' }}</td>
-                                <td>
-                                    <i class="bi bi-file-earmark-pdf text-danger"></i>
-                                    {{ resume.filename }}
-                                </td>
-                                <td>
-                                    <span class="badge bg-info">{{ resume.job_role }}</span>
-                                </td>
-                                <td>
-                                    <div class="progress" style="width: 100px;">
-                                        <div class="progress-bar 
-                                            {% if resume.match_score >= 75 %}bg-success
-                                            {% elif resume.match_score >= 50 %}bg-warning
-                                            {% else %}bg-danger{% endif %}"
-                                            role="progressbar"
-                                            style="width: {{ resume.match_score }}%">
-                                            {{ resume.match_score|round|int }}%
-                                        </div>
-                                    </div>
-                                </td>
-                                <td>
-                                    <span class="badge bg-success">
-                                        {{ resume.matched_skills|length if resume.matched_skills else 0 }}
-                                    </span>
-                                </td>
-                                <td>
-                                    <span class="badge bg-danger">
-                                        {{ resume.missing_skills|length if resume.missing_skills else 0 }}
-                                    </span>
-                                </td>
-                            </tr>
-                            {% endfor %}
-                        </tbody>
-                    </table>
-                </div>
-                {% else %}
-                <div class="alert alert-info">
-                    <i class="bi bi-info-circle"></i> No analysis history yet. Start by analyzing your first resume!
-                </div>
-                <a href="/" class="btn btn-primary">
-                    <i class="bi bi-upload"></i> Analyze Resume
-                </a>
-                {% endif %}
-            </div>
+        <div class="d-flex align-items-center gap-2 flex-wrap">
+            {% if resumes %}
+            <input type="search" id="historySearchInput" class="form-control" style="width: 230px;" placeholder="Filter by file or role..." aria-label="Filter history">
+            {% endif %}
+            <a href="/" class="cp-btn cp-btn-primary cp-btn-sm">
+                <i class="bi bi-plus-lg"></i> New Analysis
+            </a>
         </div>
     </div>
 
-    <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/js/bootstrap.bundle.min.js"></script>
-</body>
-</html>
+    {% if resumes %}
+    <div class="cp-card">
+        <div class="cp-card-header">
+            <div>
+                <h2 class="cp-card-title">Saved Analyses</h2>
+                <p class="cp-card-subtitle">{{ resumes|length }} record{% if resumes|length != 1 %}s{% endif %} stored</p>
+            </div>
+            <span class="cp-pill">Showing latest first</span>
+        </div>
+        <div class="cp-table-wrap">
+            <table class="cp-table" id="historyTable">
+                <thead>
+                    <tr>
+                        <th>Date</th>
+                        <th>Resume File</th>
+                        <th>Target Role</th>
+                        <th>Match Score</th>
+                        <th>Matched Skills</th>
+                        <th>Missing Skills</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {% for resume in resumes %}
+                    <tr data-search="{{ (resume.filename ~ ' ' ~ resume.job_role)|lower }}">
+                        <td class="text-muted text-nowrap tabular-nums">
+                            {{ resume.created_at.strftime('%b %d, %Y') }}
+                            <div style="font-size: 0.74rem;">{{ resume.created_at.strftime('%H:%M') }}</div>
+                        </td>
+                        <td>
+                            <div class="d-flex align-items-center gap-2">
+                                <i class="bi bi-file-earmark-text" style="color: var(--cp-accent);"></i>
+                                <span class="fw-semibold">{{ resume.filename }}</span>
+                            </div>
+                        </td>
+                        <td>
+                            <span class="cp-pill cp-pill-accent">{{ resume.job_role }}</span>
+                        </td>
+                        <td class="tabular-nums">
+                            <span class="cp-pill {% if resume.match_score >= 70 %}cp-pill-success{% elif resume.match_score >= 45 %}cp-pill-warning{% else %}cp-pill-danger{% endif %}">
+                                {{ "%.1f"|format(resume.match_score) }}%
+                            </span>
+                        </td>
+                        <td>
+                            <div class="cp-skill-grid">
+                                {% for skill in (resume.matched_skills or [])[:4] %}
+                                <span class="cp-skill-chip is-matched">{{ skill }}</span>
+                                {% endfor %}
+                                {% if (resume.matched_skills or [])|length > 4 %}
+                                <span class="cp-skill-chip">+{{ (resume.matched_skills or [])|length - 4 }}</span>
+                                {% endif %}
+                            </div>
+                        </td>
+                        <td>
+                            <div class="cp-skill-grid">
+                                {% for skill in (resume.missing_skills or [])[:3] %}
+                                <span class="cp-skill-chip is-missing-high">{{ skill }}</span>
+                                {% endfor %}
+                                {% if (resume.missing_skills or [])|length > 3 %}
+                                <span class="cp-skill-chip">+{{ (resume.missing_skills or [])|length - 3 }}</span>
+                                {% endif %}
+                            </div>
+                        </td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+    </div>
+    {% else %}
+    <div class="cp-card cp-card-body">
+        <div class="cp-empty">
+            <div class="cp-empty-icon"><i class="bi bi-inbox"></i></div>
+            <h2 class="fs-5 fw-semibold mb-1">No Analysis History Yet</h2>
+            <p class="small text-muted mb-3">Upload a resume to create your first saved role benchmark and historical record.</p>
+            <a href="/" class="cp-btn cp-btn-primary">
+                <i class="bi bi-file-earmark-plus"></i> Analyze First Resume
+            </a>
+        </div>
+    </div>
+    {% endif %}
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+document.addEventListener('DOMContentLoaded', function () {
+  const input = document.getElementById('historySearchInput');
+  const table = document.getElementById('historyTable');
+  if (!input || !table) return;
+  input.addEventListener('input', function () {
+    const q = this.value.trim().toLowerCase();
+    table.querySelectorAll('tbody tr').forEach((row) => {
+      const text = row.dataset.search || '';
+      row.style.display = !q || text.includes(q) ? '' : 'none';
+    });
+  });
+});
+</script>
+{% endblock %}

@@ -1,459 +1,721 @@
-/**
- * Career Readiness Dashboard — Industry Upgrade v3.0
- * Handles all data fetching, chart rendering, and UI updates for career_dashboard.html
- */
+/* ==========================================================================
+   CareerPilot AI — Career Readiness Dashboard Controller
+   Drives /dashboard, /api/projects, /api/progress with dual-theme Chart.js
+   ========================================================================== */
 
-'use strict';
-
-// ---------------------------------------------------------------------------
-// State
-// ---------------------------------------------------------------------------
-let radarChartInstance   = null;
+let radarChartInstance = null;
 let progressChartInstance = null;
-let scoreRingAnim        = null;
+let lastDashboardData = null;
+let lastProgressData = null;
 
-// ---------------------------------------------------------------------------
-// Boot
-// ---------------------------------------------------------------------------
+function esc(value) {
+  if (window.CareerPilotTheme && typeof window.CareerPilotTheme.escapeHtml === 'function') {
+    return window.CareerPilotTheme.escapeHtml(value);
+  }
+  return String(value == null ? '' : value)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function getThemeTokens() {
+  const cs = getComputedStyle(document.documentElement);
+  const val = (name, fallback) => (cs.getPropertyValue(name) || '').trim() || fallback;
+  return {
+    text: val('--cp-text', '#0f172a'),
+    textSecondary: val('--cp-text-secondary', '#475569'),
+    textMuted: val('--cp-text-muted', '#64748b'),
+    accent: val('--cp-accent', '#4f46e5'),
+    accentSoft: val('--cp-accent-soft', 'rgba(79,70,229,0.12)'),
+    success: val('--cp-success', '#059669'),
+    warning: val('--cp-warning', '#d97706'),
+    danger: val('--cp-danger', '#dc2626'),
+    info: val('--cp-info', '#0284c7'),
+    gridLine: val('--cp-grid-line', 'rgba(15,23,42,0.08)'),
+    ringTrack: val('--cp-ring-track', '#e2e8f0'),
+    surface: val('--cp-surface', '#ffffff'),
+  };
+}
+
+function getScoreTone(score) {
+  if (score >= 75) return 'success';
+  if (score >= 45) return 'warning';
+  return 'danger';
+}
+
+function getScoreColor(score, tokens) {
+  if (score >= 75) return tokens.success;
+  if (score >= 45) return tokens.warning;
+  return tokens.danger;
+}
+
 document.addEventListener('DOMContentLoaded', () => {
   loadDashboard();
-  loadProjects();
-  loadProgress();
+
+  const refreshBtn = document.getElementById('refreshBtn');
+  if (refreshBtn) {
+    refreshBtn.addEventListener('click', () => {
+      showOverlay(true);
+      loadDashboard().finally(() => showOverlay(false));
+    });
+  }
+
+  const saveProjBtn = document.getElementById('saveProjectBtn');
+  if (saveProjBtn) {
+    saveProjBtn.addEventListener('click', saveProject);
+  }
+
+  // Re-render canvas/charts when theme switches without re-fetching APIs
+  window.addEventListener('careerpilot:themechange', () => {
+    if (lastDashboardData && lastDashboardData.readiness) {
+      drawScoreRing(lastDashboardData.readiness.overall_score || 0);
+      renderRadarChart(lastDashboardData.readiness);
+    }
+    if (lastProgressData) {
+      renderProgressChart(lastProgressData);
+    }
+  });
 });
 
-// ---------------------------------------------------------------------------
-// Dashboard data
-// ---------------------------------------------------------------------------
+window.reloadDashboard = function () {
+  showOverlay(true);
+  return loadDashboard().finally(() => showOverlay(false));
+};
+
+function showOverlay(visible) {
+  const el = document.getElementById('loadingOverlay');
+  if (el) el.classList.toggle('active', Boolean(visible));
+}
+
+function showSkeleton(visible) {
+  const el = document.getElementById('dashboardSkeleton');
+  if (el) el.style.display = visible ? 'block' : 'none';
+}
+
+function showError(msg) {
+  showSkeleton(false);
+  document.getElementById('dashboardContent').style.display = 'none';
+  document.getElementById('errorState').style.display = 'block';
+  const msgEl = document.getElementById('errorMsg');
+  if (msgEl && msg) msgEl.textContent = msg;
+}
+
+function showToast(msg, tone) {
+  if (window.CareerPilotTheme && typeof window.CareerPilotTheme.toast === 'function') {
+    window.CareerPilotTheme.toast(msg, tone);
+  }
+}
+
 async function loadDashboard() {
   try {
-    const res  = await fetch('/dashboard');
+    const res = await fetch('/dashboard');
     const data = await res.json();
 
-    if (data.error) {
-      if (data.redirect) { window.location.href = data.redirect; return; }
-      showError(data.error);
-      hideDashLoading();
+    if (!res.ok) {
+      if (data.error === 'No resume uploaded yet' || data.action === 'upload_resume') {
+        showError('No active resume analysis was found for this session. Upload your resume to unlock readiness scoring, ATS diagnostics, and progress tracking.');
+        return;
+      }
+      showError(data.error || 'Failed to load dashboard data.');
       return;
     }
 
-    renderHeader(data);
-    renderScoreRing(data.readiness.overall_score);
-    renderRadarChart(data.readiness);
-    renderBreakdownDetails(data.readiness);
-    renderSkillGaps(data.gap_analysis);
-    renderMatchedSkills(data.gap_analysis);
-    renderRecommendations(data.recommendations);
-
-    if (data.ats_score) {
-      renderATSCard(data.ats_score);
-    }
-
-    hideDashLoading();
-
+    lastDashboardData = data;
+    renderDashboard(data);
+    await Promise.all([loadProjects(), loadProgress()]);
   } catch (err) {
-    showError('Failed to load dashboard. Please try again.');
-    hideDashLoading();
+    console.error('Dashboard load error:', err);
+    showError('Could not connect to the CareerPilot AI server. Please refresh or try again.');
   }
 }
 
-// ---------------------------------------------------------------------------
-// Header
-// ---------------------------------------------------------------------------
-function renderHeader(data) {
-  const r = data.readiness;
+function renderDashboard(data) {
+  showSkeleton(false);
+  document.getElementById('errorState').style.display = 'none';
+  document.getElementById('dashboardContent').style.display = 'block';
 
-  // Sub-scores
-  setText('skillMatchScore', r.skill_match_score + '%');
-  setText('experienceScore',  r.experience_score  + '%');
-  setText('evidenceScore',    r.evidence_score    + '%');
-  setText('targetRole',       data.target_role    || '—');
+  const r = data.readiness || {};
+  const gaps = data.gap_analysis || {};
+  const summary = gaps.summary || {};
+  const targetRole = data.target_role || 'Target Role';
 
-  // Status pill
-  const { label, cls, msg } = getStatusInfo(r.overall_score);
-  const pill = document.getElementById('statusPill');
-  if (pill) { pill.textContent = label; pill.className = `status-pill ${cls}`; }
-  setText('statusMessage', msg);
-}
+  // Role badge & modal label
+  const roleBadge = document.getElementById('roleBadge');
+  if (roleBadge) roleBadge.textContent = 'Target Role: ' + targetRole;
 
-function getStatusInfo(score) {
-  if (score >= 80) return { label:'🎉 Ready to Apply!',  cls:'status-excellent', msg:'Excellent match! Start applying with confidence.' };
-  if (score >= 60) return { label:'👍 Almost There',      cls:'status-good',      msg:'Good foundation! Close the gaps and start applying.' };
-  if (score >= 40) return { label:'📚 Keep Learning',     cls:'status-moderate',  msg:'Moderate match — invest time in the missing skills.' };
-  return                  { label:'🚀 Getting Started',  cls:'status-poor',      msg:'Follow the recommendations below to build your path.' };
-}
+  const kpiTargetRole = document.getElementById('kpiTargetRole');
+  if (kpiTargetRole) kpiTargetRole.textContent = targetRole;
 
-// ---------------------------------------------------------------------------
-// Score ring (animated arc on canvas)
-// ---------------------------------------------------------------------------
-function renderScoreRing(score) {
-  const canvas  = document.getElementById('scoreRingCanvas');
-  if (!canvas) return;
-  const ctx     = canvas.getContext('2d');
-  const cx      = canvas.width  / 2;
-  const cy      = canvas.height / 2;
-  const radius  = 68;
-  const lw      = 10;
-  const color   = scoreColor(score);
+  const prefCurrentRoleText = document.getElementById('cpPrefCurrentRoleText');
+  if (prefCurrentRoleText) prefCurrentRoleText.textContent = targetRole;
 
-  let current = 0;
-  const target = score;
-  const step   = target / 60;   // ~60 frames
+  // Overall score + Tier label
+  const overall = Math.round(r.overall_score || 0);
+  const overallEl = document.getElementById('overallScore');
+  const kpiOverallCard = document.getElementById('kpiOverallCard');
+  if (overallEl) overallEl.textContent = overall + '%';
+  if (kpiOverallCard) kpiOverallCard.textContent = overall + '%';
+  drawScoreRing(overall);
 
-  function draw(val) {
-    ctx.clearRect(0, 0, canvas.width, canvas.height);
-
-    // Track
-    ctx.beginPath();
-    ctx.arc(cx, cy, radius, 0, Math.PI * 2);
-    ctx.strokeStyle = 'rgba(255,255,255,0.15)';
-    ctx.lineWidth   = lw;
-    ctx.stroke();
-
-    // Fill arc
-    const startAngle = -Math.PI / 2;
-    const endAngle   = startAngle + (Math.PI * 2 * (val / 100));
-    ctx.beginPath();
-    ctx.arc(cx, cy, radius, startAngle, endAngle);
-    ctx.strokeStyle = color;
-    ctx.lineWidth   = lw;
-    ctx.lineCap     = 'round';
-    ctx.stroke();
-  }
-
-  function animate() {
-    current = Math.min(current + step, target);
-    draw(current);
-    setText('overallScore', Math.round(current) + '%');
-    if (current < target) {
-      scoreRingAnim = requestAnimationFrame(animate);
+  const tierEl = document.getElementById('kpiReadinessTier');
+  if (tierEl) {
+    if (overall >= 75) {
+      tierEl.textContent = 'Strong Alignment';
+      tierEl.className = 'cp-pill cp-pill-success';
+    } else if (overall >= 45) {
+      tierEl.textContent = 'Developing Fit';
+      tierEl.className = 'cp-pill cp-pill-warning';
+    } else {
+      tierEl.textContent = 'Foundational Stage';
+      tierEl.className = 'cp-pill cp-pill-danger';
     }
   }
 
-  cancelAnimationFrame(scoreRingAnim);
-  animate();
+  // Sub-KPI cards
+  const skillScore = Math.round(r.skill_match_score || 0);
+  const expScore = Math.round(r.experience_score || 0);
+  const evScore = Math.round(r.evidence_score || 0);
+
+  document.getElementById('kpiSkillMatch').textContent = skillScore + '%';
+  document.getElementById('kpiExperience').textContent = expScore + '%';
+  document.getElementById('kpiEvidence').textContent = evScore + '%';
+
+  const reqMatched = summary.matched_required_count ?? (gaps.matched_required || []).length;
+  const reqTotal = summary.total_required ?? (reqMatched + (gaps.missing_required || []).length);
+  const kpiSkillMeta = document.getElementById('kpiSkillMeta');
+  if (kpiSkillMeta) {
+    kpiSkillMeta.textContent = `${reqMatched} of ${reqTotal} required skills matched`;
+  }
+
+  // ATS summary in overview + full ATS card
+  const ats = data.ats_score;
+  const kpiAtsScore = document.getElementById('kpiAtsScore');
+  const kpiAtsGrade = document.getElementById('kpiAtsGrade');
+  const kpiAtsCard = document.getElementById('kpiAtsCard');
+  const kpiAtsMeta = document.getElementById('kpiAtsMeta');
+
+  if (ats && typeof ats.total_score === 'number') {
+    const atsVal = Math.round(ats.total_score);
+    const atsTone = atsVal >= 75 ? 'cp-pill-success' : atsVal >= 55 ? 'cp-pill-warning' : 'cp-pill-danger';
+    if (kpiAtsScore) kpiAtsScore.textContent = atsVal + '%';
+    if (kpiAtsGrade) {
+      kpiAtsGrade.textContent = `Grade ${ats.grade || '—'} · ${ats.grade_label || ''}`.trim();
+      kpiAtsGrade.className = 'cp-pill ' + atsTone;
+    }
+    if (kpiAtsCard) kpiAtsCard.textContent = atsVal + '%';
+    if (kpiAtsMeta) kpiAtsMeta.textContent = `Grade ${ats.grade || '—'} · ${ats.word_count || 0} words`;
+    renderATSCard(ats);
+    document.getElementById('atsEmptyFallback').style.display = 'none';
+  } else {
+    if (kpiAtsScore) kpiAtsScore.textContent = 'N/A';
+    if (kpiAtsGrade) {
+      kpiAtsGrade.textContent = 'Not Run';
+      kpiAtsGrade.className = 'cp-pill';
+    }
+    if (kpiAtsCard) kpiAtsCard.textContent = 'N/A';
+    if (kpiAtsMeta) kpiAtsMeta.textContent = 'Upload via workspace for ATS audit';
+    document.getElementById('atsCard').style.display = 'none';
+    document.getElementById('atsEmptyFallback').style.display = 'block';
+  }
+
+  renderRadarChart(r);
+  renderBreakdown(r);
+  renderSkillsAnalysis(gaps);
+  renderRecommendations(data.recommendations || []);
 }
 
-// ---------------------------------------------------------------------------
-// Radar chart
-// ---------------------------------------------------------------------------
-function renderRadarChart(readiness) {
+function drawScoreRing(score) {
+  const canvas = document.getElementById('scoreRingCanvas');
+  if (!canvas) return;
+  const ctx = canvas.getContext('2d');
+  const tokens = getThemeTokens();
+  const dpr = window.devicePixelRatio || 1;
+  const size = 96;
+
+  canvas.width = size * dpr;
+  canvas.height = size * dpr;
+  canvas.style.width = size + 'px';
+  canvas.style.height = size + 'px';
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+  const cx = size / 2;
+  const cy = size / 2;
+  const radius = 40;
+  const lineWidth = 8;
+
+  ctx.clearRect(0, 0, size, size);
+
+  // Track
+  ctx.beginPath();
+  ctx.arc(cx, cy, radius, 0, 2 * Math.PI);
+  ctx.strokeStyle = tokens.ringTrack;
+  ctx.lineWidth = lineWidth;
+  ctx.stroke();
+
+  // Value arc
+  const clamped = Math.max(0, Math.min(100, Number(score) || 0));
+  if (clamped > 0) {
+    const start = -Math.PI / 2;
+    const end = start + (clamped / 100) * 2 * Math.PI;
+    ctx.beginPath();
+    ctx.arc(cx, cy, radius, start, end);
+    ctx.strokeStyle = getScoreColor(clamped, tokens);
+    ctx.lineWidth = lineWidth;
+    ctx.lineCap = 'round';
+    ctx.stroke();
+  }
+}
+
+function renderRadarChart(r) {
   const canvas = document.getElementById('radarChart');
   if (!canvas) return;
+  const ctx = canvas.getContext('2d');
+  const tokens = getThemeTokens();
 
-  if (radarChartInstance) { radarChartInstance.destroy(); }
+  if (radarChartInstance) radarChartInstance.destroy();
 
-  radarChartInstance = new Chart(canvas.getContext('2d'), {
+  radarChartInstance = new Chart(ctx, {
     type: 'radar',
     data: {
-      labels: ['Skill Match', 'Experience', 'Evidence', 'Overall'],
-      datasets: [{
-        label: 'Your Score',
-        data: [
-          readiness.skill_match_score,
-          readiness.experience_score,
-          readiness.evidence_score,
-          readiness.overall_score,
-        ],
-        backgroundColor: 'rgba(79,70,229,0.15)',
-        borderColor:     'rgba(79,70,229,0.85)',
-        borderWidth: 2,
-        pointBackgroundColor: '#4f46e5',
-        pointRadius: 5,
-        pointHoverRadius: 7,
-      }, {
-        label: 'Target (100%)',
-        data:  [100, 100, 100, 100],
-        backgroundColor: 'transparent',
-        borderColor: 'rgba(156,163,175,0.35)',
-        borderWidth: 1,
-        borderDash: [5, 5],
-        pointRadius: 0,
-      }],
+      labels: ['Skill Match (50%)', 'Experience (30%)', 'Evidence (20%)'],
+      datasets: [
+        {
+          label: 'Candidate Readiness',
+          data: [
+            Math.round(r.skill_match_score || 0),
+            Math.round(r.experience_score || 0),
+            Math.round(r.evidence_score || 0),
+          ],
+          backgroundColor: tokens.accentSoft,
+          borderColor: tokens.accent,
+          borderWidth: 2,
+          pointBackgroundColor: tokens.accent,
+          pointBorderColor: tokens.surface,
+          pointBorderWidth: 2,
+          pointRadius: 4,
+          pointHoverRadius: 6,
+        },
+      ],
     },
     options: {
       responsive: true,
       maintainAspectRatio: false,
       scales: {
         r: {
-          beginAtZero: true,
+          min: 0,
           max: 100,
-          ticks: { stepSize: 25, font: { size: 10 }, color: '#9ca3af', backdropColor: 'transparent' },
-          grid:       { color: 'rgba(0,0,0,0.06)' },
-          angleLines: { color: 'rgba(0,0,0,0.08)' },
-          pointLabels:{ font: { size: 11, weight: '600' }, color: '#374151' },
+          ticks: {
+            stepSize: 25,
+            color: tokens.textMuted,
+            backdropColor: 'transparent',
+            font: { size: 10, family: 'Inter, sans-serif' },
+          },
+          grid: { color: tokens.gridLine },
+          angleLines: { color: tokens.gridLine },
+          pointLabels: {
+            color: tokens.text,
+            font: { size: 11, weight: '600', family: 'Inter, sans-serif' },
+          },
         },
       },
       plugins: {
         legend: { display: false },
         tooltip: {
-          callbacks: { label: ctx => ` ${ctx.dataset.label}: ${ctx.raw}%` },
+          callbacks: {
+            label: (ctxItem) => ` ${ctxItem.parsed.r}%`,
+          },
         },
       },
     },
   });
 }
 
-// ---------------------------------------------------------------------------
-// Breakdown details (beside radar chart)
-// ---------------------------------------------------------------------------
-function renderBreakdownDetails(readiness) {
-  const el = document.getElementById('breakdownDetails');
-  if (!el) return;
-
+function renderBreakdown(r) {
+  const bd = r.breakdown || {};
   const items = [
-    { label: 'Skill Match',  score: readiness.skill_match_score, weight: '50%', icon: 'bi-code-slash'    },
-    { label: 'Experience',   score: readiness.experience_score,  weight: '30%', icon: 'bi-briefcase'      },
-    { label: 'Evidence',     score: readiness.evidence_score,    weight: '20%', icon: 'bi-folder-check'   },
+    {
+      label: 'Skill Match',
+      weight: '50% weight',
+      score: Math.round(r.skill_match_score || 0),
+      contrib: bd.skill_match ? bd.skill_match.contribution : ((r.skill_match_score || 0) * 0.5).toFixed(1),
+      tone: 'accent',
+    },
+    {
+      label: 'Experience Depth',
+      weight: '30% weight',
+      score: Math.round(r.experience_score || 0),
+      contrib: bd.experience ? bd.experience.contribution : ((r.experience_score || 0) * 0.3).toFixed(1),
+      tone: 'info',
+    },
+    {
+      label: 'Portfolio Evidence',
+      weight: '20% weight',
+      score: Math.round(r.evidence_score || 0),
+      contrib: bd.evidence ? bd.evidence.contribution : ((r.evidence_score || 0) * 0.2).toFixed(1),
+      tone: 'success',
+    },
   ];
 
-  el.innerHTML = items.map(item => {
-    const color = scoreColor(item.score);
-    return `
-      <div class="mb-3">
-        <div class="d-flex justify-content-between align-items-center mb-1">
-          <span class="fw-semibold" style="font-size:0.88rem;">
-            <i class="bi ${item.icon} me-1" style="color:${color};"></i>${item.label}
-          </span>
-          <div>
-            <span class="fw-bold" style="color:${color};font-size:0.9rem;">${item.score}%</span>
-            <span class="text-muted" style="font-size:0.75rem;"> · ${item.weight}</span>
+  const container = document.getElementById('breakdownDetails');
+  if (!container) return;
+
+  container.innerHTML = items
+    .map((item) => {
+      const fillClass = item.tone === 'accent' ? '' : `is-${item.tone}`;
+      return `
+        <div>
+          <div class="d-flex justify-content-between align-items-baseline mb-1">
+            <div>
+              <span class="small fw-semibold">${esc(item.label)}</span>
+              <span class="small text-muted ms-1">(${esc(item.weight)})</span>
+            </div>
+            <div class="small tabular-nums">
+              <span class="fw-semibold">${item.score}%</span>
+              <span class="text-muted ms-1">&middot; +${esc(item.contrib)} pts</span>
+            </div>
+          </div>
+          <div class="cp-progress-track">
+            <div class="cp-progress-fill ${fillClass}" style="width: ${Math.max(0, Math.min(100, item.score))}%"></div>
           </div>
         </div>
-        <div style="height:8px;background:#e5e7eb;border-radius:4px;overflow:hidden;">
-          <div style="height:8px;background:${color};border-radius:4px;width:${item.score}%;transition:width 1s ease;"></div>
+      `;
+    })
+    .join('');
+}
+
+function renderSkillsAnalysis(gaps) {
+  const matchedReq = gaps.matched_required || [];
+  const matchedOpt = gaps.matched_optional || [];
+  const missingReq = gaps.missing_required || [];
+  const missingOpt = gaps.missing_optional || [];
+  const summary = gaps.summary || {};
+
+  // Top summary pills
+  const pillsWrap = document.getElementById('skillsSummaryPills');
+  if (pillsWrap) {
+    pillsWrap.innerHTML = `
+      <span class="cp-pill cp-pill-success"><i class="bi bi-check-circle"></i> ${matchedReq.length}/${summary.total_required ?? matchedReq.length + missingReq.length} Required Matched</span>
+      <span class="cp-pill cp-pill-info"><i class="bi bi-plus-circle"></i> ${matchedOpt.length}/${summary.total_optional ?? matchedOpt.length + missingOpt.length} Optional Matched</span>
+      <span class="cp-pill ${missingReq.length > 0 ? 'cp-pill-danger' : 'cp-pill-success'}">${missingReq.length} High Priority Gaps</span>
+    `;
+  }
+
+  document.getElementById('matchedSummaryCount').textContent = `${matchedReq.length + matchedOpt.length} matched`;
+  document.getElementById('gapsSummaryCount').textContent = `${missingReq.length + missingOpt.length} missing`;
+
+  // Strengths Panel
+  const matchedContainer = document.getElementById('matchedSkills');
+  let matchedHtml = '';
+
+  if (matchedReq.length === 0 && matchedOpt.length === 0) {
+    matchedHtml = `
+      <div class="cp-empty">
+        <div class="cp-empty-icon"><i class="bi bi-search"></i></div>
+        <div class="small fw-semibold mb-1">No Matching Role Skills Detected Yet</div>
+        <div class="small text-muted">Upload a resume with explicit skills or switch your target role in settings.</div>
+      </div>
+    `;
+  } else {
+    if (matchedReq.length > 0) {
+      matchedHtml += `
+        <div class="mb-3">
+          <div class="small fw-semibold mb-2">Required Skills Covered (${matchedReq.length})</div>
+          <div class="cp-skill-grid">
+            ${matchedReq
+              .map((s) => {
+                const yrs = Number(s.experience_years || 0);
+                const yrTag = yrs > 0 ? `<span class="cp-skill-sub">${yrs}y</span>` : '';
+                return `<span class="cp-skill-chip is-matched"><i class="bi bi-check-circle-fill"></i><span>${esc(s.skill)}</span>${yrTag}</span>`;
+              })
+              .join('')}
+          </div>
         </div>
-      </div>`;
-  }).join('');
+      `;
+    }
+    if (matchedOpt.length > 0) {
+      matchedHtml += `
+        <div>
+          <div class="small fw-semibold mb-2">Optional &amp; Bonus Skills (${matchedOpt.length})</div>
+          <div class="cp-skill-grid">
+            ${matchedOpt
+              .map((s) => {
+                const yrs = Number(s.experience_years || 0);
+                const yrTag = yrs > 0 ? `<span class="cp-skill-sub">${yrs}y</span>` : '';
+                return `<span class="cp-skill-chip"><i class="bi bi-check2" style="color: var(--cp-info);"></i><span>${esc(s.skill)}</span>${yrTag}</span>`;
+              })
+              .join('')}
+          </div>
+        </div>
+      `;
+    }
+  }
+  matchedContainer.innerHTML = matchedHtml;
+
+  // Skill Gaps Panel (Grouped by Priority)
+  const gapsContainer = document.getElementById('skillGaps');
+  let gapsHtml = '';
+
+  if (missingReq.length === 0 && missingOpt.length === 0) {
+    gapsHtml = `
+      <div class="cp-alert cp-alert-success">
+        <i class="bi bi-check-circle-fill" style="color: var(--cp-success);"></i>
+        <div>
+          <div class="fw-semibold">Full Role Skill Coverage</div>
+          <div class="small text-muted">No missing required or optional skills were detected for this role.</div>
+        </div>
+      </div>
+    `;
+  } else {
+    if (missingReq.length > 0) {
+      gapsHtml += `
+        <div class="mb-3">
+          <div class="d-flex align-items-center justify-content-between mb-2">
+            <span class="small fw-semibold">Required Skills Missing (${missingReq.length})</span>
+            <span class="cp-pill cp-pill-danger">High Priority</span>
+          </div>
+          <div class="cp-skill-grid">
+            ${missingReq
+              .map(
+                (s) =>
+                  `<span class="cp-skill-chip is-missing-high" title="${esc(s.reason || 'Required for target role')}"><i class="bi bi-exclamation-circle-fill"></i><span>${esc(s.skill)}</span></span>`
+              )
+              .join('')}
+          </div>
+        </div>
+      `;
+    }
+
+    if (missingOpt.length > 0) {
+      gapsHtml += `
+        <div>
+          <div class="d-flex align-items-center justify-content-between mb-2">
+            <span class="small fw-semibold">Optional Skills to Consider (${missingOpt.length})</span>
+            <span class="cp-pill cp-pill-warning">Medium Priority</span>
+          </div>
+          <div class="cp-skill-grid">
+            ${missingOpt
+              .map(
+                (s) =>
+                  `<span class="cp-skill-chip is-missing-med" title="${esc(s.reason || 'Recommended for role')}"><i class="bi bi-dash-circle"></i><span>${esc(s.skill)}</span></span>`
+              )
+              .join('')}
+          </div>
+        </div>
+      `;
+    }
+  }
+  gapsContainer.innerHTML = gapsHtml;
 }
 
-// ---------------------------------------------------------------------------
-// Skill gaps
-// ---------------------------------------------------------------------------
-function renderSkillGaps(gapAnalysis) {
-  const el = document.getElementById('skillGaps');
-  if (!el) return;
-
-  const missing_req = gapAnalysis.missing_required || [];
-  const missing_opt = gapAnalysis.missing_optional || [];
-
-  document.getElementById('gapCount').textContent =
-    (missing_req.length + missing_opt.length) || '';
-
-  if (missing_req.length === 0 && missing_opt.length === 0) {
-    el.innerHTML = `<div class="empty-state"><i class="bi bi-check-circle text-success"></i>
-      <p class="fw-semibold text-success">No skill gaps — you have everything required!</p></div>`;
-    return;
-  }
-
-  let html = '';
-
-  if (missing_req.length) {
-    html += `<p class="fw-semibold mb-2" style="font-size:0.88rem;">
-      <span class="badge priority-high me-2">HIGH PRIORITY</span>Required — learn these first</p>`;
-    html += '<div class="mb-3">' + missing_req.map(s => `
-      <span class="skill-tag skill-missing">
-        <i class="bi bi-x-circle me-1"></i>${s.skill || s}
-      </span>`).join('') + '</div>';
-  }
-
-  if (missing_opt.length) {
-    html += `<p class="fw-semibold mb-2" style="font-size:0.88rem;">
-      <span class="badge priority-medium me-2">MEDIUM</span>Optional — nice to have</p>`;
-    html += '<div>' + missing_opt.map(s => `
-      <span class="skill-tag skill-optional">
-        <i class="bi bi-dash-circle me-1"></i>${s.skill || s}
-      </span>`).join('') + '</div>';
-  }
-
-  el.innerHTML = html;
-}
-
-// ---------------------------------------------------------------------------
-// Matched skills (strengths)
-// ---------------------------------------------------------------------------
-function renderMatchedSkills(gapAnalysis) {
-  const el = document.getElementById('matchedSkills');
-  if (!el) return;
-
-  const matched_req = gapAnalysis.matched_required || [];
-  const matched_opt = gapAnalysis.matched_optional || [];
-  const total = matched_req.length + matched_opt.length;
-
-  document.getElementById('strengthCount').textContent = total || '';
-
-  if (total === 0) {
-    el.innerHTML = `<div class="empty-state"><i class="bi bi-search"></i>
-      <p>No matched skills detected yet.</p></div>`;
-    return;
-  }
-
-  let html = '';
-  if (matched_req.length) {
-    html += '<p class="fw-semibold mb-2" style="font-size:0.82rem;color:#6b7280;">REQUIRED SKILLS</p>';
-    html += matched_req.map(s => {
-      const yrs = s.experience_years ? ` · ${s.experience_years}y` : '';
-      return `<span class="skill-tag skill-matched">
-        <i class="bi bi-check-circle me-1"></i>${s.skill || s}${yrs}
-      </span>`;
-    }).join('');
-  }
-  if (matched_opt.length) {
-    html += '<p class="fw-semibold mt-3 mb-2" style="font-size:0.82rem;color:#6b7280;">OPTIONAL SKILLS</p>';
-    html += matched_opt.map(s =>
-      `<span class="skill-tag skill-pref-ok">
-        <i class="bi bi-check me-1"></i>${s.skill || s}
-      </span>`
-    ).join('');
-  }
-
-  el.innerHTML = html;
-}
-
-// ---------------------------------------------------------------------------
-// Recommendations
-// ---------------------------------------------------------------------------
 function renderRecommendations(recs) {
-  const el = document.getElementById('recommendations');
-  if (!el) return;
+  const container = document.getElementById('recommendations');
+  if (!container) return;
 
   if (!recs || recs.length === 0) {
-    el.innerHTML = `<div class="empty-state"><i class="bi bi-lightbulb"></i>
-      <p>No recommendations yet.</p></div>`;
+    container.innerHTML = `
+      <div class="cp-empty">
+        <div class="cp-empty-icon"><i class="bi bi-check2-all"></i></div>
+        <div class="small fw-semibold mb-1">No Immediate Action Items</div>
+        <div class="small text-muted">Your current skill and evidence metrics show strong alignment with this role.</div>
+      </div>
+    `;
     return;
   }
 
-  el.innerHTML = recs.map((r, i) => `
-    <div class="rec-card">
-      <div class="d-flex gap-3 align-items-start">
-        <div class="rec-num">${r.priority || i + 1}</div>
-        <div>
-          <div class="fw-bold mb-1" style="font-size:0.92rem;">${r.title || r.message || ''}</div>
-          ${r.detail ? `<div class="text-muted" style="font-size:0.83rem;line-height:1.5;">${r.detail}</div>` : ''}
-          ${r.type   ? `<span class="badge mt-2 text-white" style="background:linear-gradient(135deg,#4f46e5,#7c3aed);font-size:0.72rem;">${r.type.replace(/_/g,' ')}</span>` : ''}
+  container.innerHTML = recs
+    .map((rec) => {
+      const pr = String(rec.priority || 'medium').toLowerCase();
+      const prClass = pr === 'high' ? 'priority-high' : pr === 'low' ? 'priority-low' : 'priority-medium';
+      const badgeTone = pr === 'high' ? 'cp-pill-danger' : pr === 'low' ? 'cp-pill-success' : 'cp-pill-warning';
+      const prLabel = pr.charAt(0).toUpperCase() + pr.slice(1) + ' Priority';
+
+      return `
+        <div class="cp-rec-item ${prClass}">
+          <div class="d-flex align-items-start justify-content-between gap-2 mb-1 flex-wrap">
+            <div class="fw-semibold small">${esc(rec.title)}</div>
+            <span class="cp-pill ${badgeTone}">${esc(prLabel)}</span>
+          </div>
+          <p class="small text-muted mb-2">${esc(rec.detail)}</p>
+          <div class="d-flex align-items-center justify-content-between flex-wrap gap-2 small">
+            ${rec.action ? `<span style="color: var(--cp-accent);" class="fw-medium"><i class="bi bi-arrow-return-right me-1"></i>${esc(rec.action)}</span>` : '<span></span>'}
+            ${rec.estimated_time ? `<span class="text-muted tabular-nums"><i class="bi bi-clock me-1"></i>${esc(rec.estimated_time)}</span>` : ''}
+          </div>
         </div>
-      </div>
-    </div>`).join('');
+      `;
+    })
+    .join('');
 }
 
-// ---------------------------------------------------------------------------
-// ATS card
-// ---------------------------------------------------------------------------
 function renderATSCard(ats) {
   const card = document.getElementById('atsCard');
-  const body = document.getElementById('atsCardBody');
-  if (!card || !body) return;
+  const badge = document.getElementById('atsScoreBadge');
+  const content = document.getElementById('atsContent');
+  if (!card || !ats) return;
 
-  const gradeColors = { A:'#10b981', B:'#3b82f6', C:'#f59e0b', D:'#f97316', F:'#ef4444' };
-  const color = gradeColors[ats.grade] || '#6b7280';
+  card.style.display = 'block';
+  const total = Math.round(ats.total_score || 0);
+  const badgeClass = total >= 75 ? 'cp-pill-success' : total >= 55 ? 'cp-pill-warning' : 'cp-pill-danger';
+  badge.className = 'cp-pill ' + badgeClass;
+  badge.textContent = `${total}% · Grade ${ats.grade || '—'}`;
 
-  document.getElementById('atsGradeBadge').innerHTML =
-    `<span style="color:${color};">${ats.grade}</span>`;
+  const bd = ats.breakdown || {};
+  const cats = [
+    { name: 'Keyword Match', data: bd.keyword_match },
+    { name: 'Section Structure', data: bd.section_structure },
+    { name: 'Contact Info', data: bd.contact_info },
+    { name: 'Quantification', data: bd.quantification },
+    { name: 'Action Verbs', data: bd.action_verbs },
+    { name: 'Formatting', data: bd.formatting },
+  ];
 
-  const bkd = ats.breakdown || {};
-  const bkdHtml = Object.entries(bkd).map(([key, val]) => `
-    <div class="col-6 col-md-4 mb-2">
-      <div class="p-2 rounded" style="background:#f9fafb;border:1px solid #e5e7eb;">
-        <div class="d-flex justify-content-between mb-1">
-          <span style="font-size:0.75rem;font-weight:600;">${key.replace(/_/g,' ').replace(/\b\w/g,c=>c.toUpperCase())}</span>
-          <span style="font-size:0.75rem;font-weight:700;color:${val.score>=70?'#10b981':val.score>=50?'#f59e0b':'#ef4444'};">${val.score}%</span>
+  const factorsHtml = cats
+    .filter((c) => c.data && typeof c.data === 'object')
+    .map((c) => {
+      const rawScore = Number(c.data.score);
+      const pct = Number.isFinite(rawScore) ? Math.max(0, Math.min(100, Math.round(rawScore))) : 0;
+      const weightTag = c.data.weight ? ` · ${esc(c.data.weight)} wt` : '';
+      const fillTone = pct >= 70 ? 'is-success' : pct >= 45 ? 'is-warning' : 'is-danger';
+      return `
+        <div class="mb-2">
+          <div class="d-flex justify-content-between small mb-1">
+            <span class="fw-medium">${esc(c.name)}</span>
+            <span class="text-muted tabular-nums">${pct}%${weightTag}</span>
+          </div>
+          <div class="cp-progress-track">
+            <div class="cp-progress-fill ${fillTone}" style="width: ${pct}%"></div>
+          </div>
         </div>
-        <div style="height:4px;background:#e5e7eb;border-radius:2px;">
-          <div style="height:4px;background:${val.score>=70?'#10b981':val.score>=50?'#f59e0b':'#ef4444'};border-radius:2px;width:${val.score}%;"></div>
+      `;
+    })
+    .join('');
+
+  const tips = (ats.improvement_tips || []).slice(0, 3);
+  const tipsHtml =
+    tips.length > 0
+      ? `
+        <div class="mt-3 pt-3" style="border-top: 1px solid var(--cp-border-subtle);">
+          <div class="small fw-semibold mb-2">Top ATS Improvements</div>
+          <div class="d-flex flex-column gap-2">
+            ${tips
+              .map(
+                (t) => `
+                <div class="cp-list-row py-2 px-3 small">
+                  <div class="d-flex justify-content-between gap-2 mb-1">
+                    <span class="fw-semibold">${esc(t.category || 'Improvement')}</span>
+                    <span class="cp-pill ${t.priority === 'High' ? 'cp-pill-danger' : 'cp-pill-warning'}">${esc(t.impact || t.priority || '')}</span>
+                  </div>
+                  <div class="text-muted">${esc(t.tip)}</div>
+                </div>
+              `
+              )
+              .join('')}
+          </div>
         </div>
-        <div style="font-size:0.7rem;color:#9ca3af;margin-top:2px;">${val.weight}</div>
-      </div>
-    </div>`).join('');
+      `
+      : '';
 
-  const tips = (ats.improvement_tips || []).filter(t => t.impact !== 'LOW').slice(0, 3);
-  const tipsHtml = tips.map(t => `
-    <div class="d-flex gap-2 mb-2 p-2 rounded" style="background:#fafafa;border:1px solid #f3f4f6;">
-      <span class="badge flex-shrink-0" style="height:fit-content;margin-top:2px;background:${
-        t.impact==='CRITICAL'?'#fee2e2':t.impact==='HIGH'?'#fef3c7':'#dbeafe'};color:${
-        t.impact==='CRITICAL'?'#991b1b':t.impact==='HIGH'?'#92400e':'#1e40af'};">${t.impact}</span>
-      <span style="font-size:0.82rem;">${t.tip}</span>
-    </div>`).join('');
-
-  body.innerHTML = `
-    <div class="d-flex align-items-center gap-3 mb-3">
-      <div class="ats-grade-badge" style="background:${color}15;border:3px solid ${color};color:${color};">
-        ${ats.grade}
+  content.innerHTML = `
+    <div class="d-flex align-items-center justify-content-between flex-wrap gap-2 mb-3 p-2 rounded-3" style="background: var(--cp-surface-subtle);">
+      <div class="small">
+        <span class="fw-semibold">${esc(ats.grade_label || 'ATS Assessment')}</span>
+        <span class="text-muted ms-2">${ats.word_count || 0} words parsed</span>
       </div>
-      <div>
-        <div class="fw-bold fs-4" style="color:${color};">${ats.total_score}%</div>
-        <div class="text-muted" style="font-size:0.85rem;">${ats.grade_label}</div>
-        <div class="text-muted" style="font-size:0.8rem;">${ats.word_count} words in resume</div>
-      </div>
+      <span class="small fw-bold tabular-nums">${total}/100</span>
     </div>
-    <div class="row g-1 mb-3">${bkdHtml}</div>
-    ${tipsHtml ? `<p class="fw-semibold mb-2" style="font-size:0.88rem;"><i class="bi bi-tools me-1 text-warning"></i>Top Improvements</p>${tipsHtml}` : ''}`;
-
-  card.style.display = '';
+    ${factorsHtml}
+    ${tipsHtml}
+  `;
 }
 
-// ---------------------------------------------------------------------------
-// Projects
-// ---------------------------------------------------------------------------
 async function loadProjects() {
   try {
-    const res  = await fetch('/api/projects');
+    const res = await fetch('/api/projects');
     const data = await res.json();
     renderProjects(data.projects || []);
-  } catch {
-    document.getElementById('projectsList').innerHTML =
-      '<p class="text-muted text-center">Failed to load projects.</p>';
+  } catch (err) {
+    console.error('Error loading projects:', err);
   }
 }
 
 function renderProjects(projects) {
-  const el = document.getElementById('projectsList');
-  if (!el) return;
+  const container = document.getElementById('projectsList');
+  if (!container) return;
 
-  if (!projects.length) {
-    el.innerHTML = `
-      <div class="empty-state">
-        <i class="bi bi-folder-x"></i>
-        <p class="fw-semibold">No projects yet</p>
-        <p>Add projects to boost your evidence score by up to +20 points.</p>
-      </div>`;
+  if (!projects || projects.length === 0) {
+    container.innerHTML = `
+      <div class="cp-empty">
+        <div class="cp-empty-icon"><i class="bi bi-folder-plus"></i></div>
+        <div class="fw-semibold small mb-1">No Portfolio Projects Added Yet</div>
+        <div class="small text-muted mb-3">Add personal, academic, or open-source projects to document applied skills for your Evidence score.</div>
+        <button type="button" class="cp-btn cp-btn-secondary cp-btn-sm" data-bs-toggle="modal" data-bs-target="#addProjectModal">
+          <i class="bi bi-plus-lg"></i> Add Your First Project
+        </button>
+      </div>
+    `;
     return;
   }
 
-  el.innerHTML = projects.map(p => {
-    const skills = (p.skills_used || []).map(s =>
-      `<span class="project-skill-tag">${s}</span>`).join('');
-    const dates = p.start_date
-      ? `<span class="text-muted" style="font-size:0.78rem;">${p.start_date} → ${p.end_date || 'Present'}</span>`
-      : '';
-    const urlBadge = p.project_url
-      ? `<a href="${p.project_url}" target="_blank" class="badge text-decoration-none ms-2"
-           style="background:#d1fae5;color:#065f46;"><i class="bi bi-link me-1"></i>URL ✓</a>`
-      : '';
-
-    return `
-      <div class="project-item" id="proj-${p.id}">
-        <div class="d-flex justify-content-between align-items-start mb-1">
-          <span class="fw-bold" style="font-size:0.92rem;">${p.title}${urlBadge}</span>
-          <button class="btn btn-link btn-sm p-0 text-danger" onclick="deleteProject(${p.id})" title="Delete">
-            <i class="bi bi-trash"></i>
-          </button>
-        </div>
-        ${p.description ? `<p class="text-muted mb-1" style="font-size:0.82rem;">${p.description}</p>` : ''}
-        ${dates}
-        ${skills ? `<div class="mt-2">${skills}</div>` : ''}
-      </div>`;
-  }).join('');
+  container.innerHTML = `
+    <div class="row g-3">
+      ${projects
+        .map((p) => {
+          const skills = (p.skills_used || [])
+            .map((s) => `<span class="cp-skill-chip">${esc(s)}</span>`)
+            .join('');
+          const safeUrl =
+            p.project_url && /^https?:\/\//i.test(p.project_url) ? esc(p.project_url) : '';
+          return `
+            <div class="col-md-6">
+              <div class="cp-list-row h-100 d-flex flex-column justify-content-between gap-2">
+                <div>
+                  <div class="d-flex justify-content-between align-items-start gap-2 mb-1">
+                    <div class="fw-semibold">${esc(p.title)}</div>
+                    <button type="button" class="cp-btn cp-btn-danger-ghost cp-btn-sm" onclick="deleteProject(${Number(p.id)})" aria-label="Delete project">
+                      <i class="bi bi-trash"></i>
+                    </button>
+                  </div>
+                  ${p.description ? `<p class="small text-muted mb-2">${esc(p.description)}</p>` : ''}
+                  ${skills ? `<div class="cp-skill-grid mb-2">${skills}</div>` : ''}
+                </div>
+                <div class="d-flex align-items-center justify-content-between small text-muted pt-2" style="border-top: 1px solid var(--cp-border-subtle);">
+                  <span>${p.start_date ? `<i class="bi bi-calendar3 me-1"></i>${esc(p.start_date)}${p.end_date ? ' &ndash; ' + esc(p.end_date) : ' &ndash; Present'}` : 'Undated project'}</span>
+                  ${safeUrl ? `<a href="${safeUrl}" target="_blank" rel="noopener noreferrer" class="fw-medium">Repository <i class="bi bi-box-arrow-up-right ms-1"></i></a>` : ''}
+                </div>
+              </div>
+            </div>
+          `;
+        })
+        .join('')}
+    </div>
+  `;
 }
 
-async function addProject() {
-  const title = document.getElementById('projectTitle').value.trim();
-  if (!title) { showToast('Project title is required', 'warning'); return; }
+async function saveProject() {
+  const titleEl = document.getElementById('projTitle');
+  const title = (titleEl.value || '').trim();
+  if (!title) {
+    titleEl.focus();
+    showToast('Project title is required.', 'warning');
+    return;
+  }
 
-  const skillsRaw = document.getElementById('projectSkills').value;
-  const skills = skillsRaw.split(',').map(s => s.trim()).filter(Boolean);
+  const desc = (document.getElementById('projDesc').value || '').trim();
+  const skillsStr = (document.getElementById('projSkills').value || '').trim();
+  const startDate = document.getElementById('projStart').value || null;
+  const endDate = document.getElementById('projEnd').value || null;
+  const url = (document.getElementById('projUrl').value || '').trim() || null;
 
-  const btn = document.getElementById('saveProjectBtn');
-  btn.disabled = true;
-  btn.innerHTML = '<span class="spinner-border spinner-border-sm me-1"></span>Saving…';
+  const skillsList = skillsStr
+    ? skillsStr
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean)
+    : [];
+
+  const saveBtn = document.getElementById('saveProjectBtn');
+  saveBtn.disabled = true;
 
   try {
     const res = await fetch('/api/projects', {
@@ -461,123 +723,153 @@ async function addProject() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         title,
-        description:  document.getElementById('projectDescription').value.trim(),
-        skills_used:  skills,
-        start_date:   document.getElementById('projectStartDate').value || null,
-        end_date:     document.getElementById('projectEndDate').value   || null,
-        project_url:  document.getElementById('projectUrl').value.trim() || null,
+        description: desc,
+        skills_used: skillsList,
+        start_date: startDate,
+        end_date: endDate,
+        project_url: url,
       }),
     });
 
-    const data = await res.json();
-    if (data.error) { showToast(data.error, 'danger'); return; }
-
-    // Close modal, reset form, reload
-    bootstrap.Modal.getInstance(document.getElementById('addProjectModal')).hide();
-    ['projectTitle','projectDescription','projectSkills','projectStartDate',
-     'projectEndDate','projectUrl'].forEach(id => { document.getElementById(id).value = ''; });
-
-    showToast('Project added! Recalculating your score…', 'success');
-    await loadProjects();
-    await loadDashboard();     // re-score with new evidence
-    await loadProgress();
-
-  } catch {
-    showToast('Failed to add project. Please try again.', 'danger');
+    if (res.ok) {
+      const modalEl = document.getElementById('addProjectModal');
+      const modal = bootstrap.Modal.getInstance(modalEl);
+      if (modal) modal.hide();
+      document.getElementById('projectForm').reset();
+      showToast('Project added and Evidence score updated.', 'success');
+      await loadDashboard();
+    } else {
+      const err = await res.json();
+      showToast(err.error || 'Could not save project.', 'danger');
+    }
+  } catch (err) {
+    showToast('Network error while saving project.', 'danger');
   } finally {
-    btn.disabled = false;
-    btn.innerHTML = '<i class="bi bi-plus-circle me-1"></i>Add Project';
+    saveBtn.disabled = false;
   }
 }
 
 async function deleteProject(id) {
-  if (!confirm('Delete this project? This will affect your evidence score.')) return;
+  if (!confirm('Remove this project from your session portfolio?')) return;
   try {
     const res = await fetch(`/api/projects/${id}`, { method: 'DELETE' });
-    const data = await res.json();
-    if (data.error) { showToast(data.error, 'danger'); return; }
-    showToast('Project deleted', 'info');
-    await loadProjects();
-    await loadDashboard();
-    await loadProgress();
-  } catch {
-    showToast('Failed to delete project', 'danger');
+    if (res.ok) {
+      showToast('Project removed.', 'info');
+      await loadDashboard();
+    } else {
+      showToast('Could not remove project.', 'danger');
+    }
+  } catch (_) {
+    showToast('Network error while removing project.', 'danger');
   }
 }
 
-// ---------------------------------------------------------------------------
-// Progress chart
-// ---------------------------------------------------------------------------
 async function loadProgress() {
   try {
-    const res  = await fetch('/api/progress');
+    const res = await fetch('/api/progress');
     const data = await res.json();
+    lastProgressData = data;
     renderProgressChart(data);
-    renderProgressTimeline(data);
-  } catch {
-    document.getElementById('progressTimeline').innerHTML =
-      '<p class="text-muted text-center">Failed to load progress.</p>';
+  } catch (err) {
+    console.error('Error loading progress:', err);
   }
 }
 
 function renderProgressChart(data) {
-  const canvas = document.getElementById('progressChart');
-  if (!canvas) return;
+  const timeline = (data && data.timeline) || [];
+  const chartBox = document.getElementById('progressChartContainer');
+  const emptyState = document.getElementById('progressEmptyState');
+  const timelineEl = document.getElementById('progressTimeline');
+  const deltaBadge = document.getElementById('progressDeltaBadge');
 
-  const timeline = data.timeline || [];
-
-  if (progressChartInstance) { progressChartInstance.destroy(); }
-
-  if (timeline.length < 2) {
-    // Not enough data — show placeholder message
-    canvas.style.display = 'none';
+  if (timeline.length === 0) {
+    if (chartBox) chartBox.style.display = 'none';
+    if (deltaBadge) deltaBadge.style.display = 'none';
+    if (emptyState) {
+      emptyState.style.display = 'block';
+      emptyState.innerHTML = `
+        <div class="cp-empty">
+          <div class="cp-empty-icon"><i class="bi bi-clock-history"></i></div>
+          <div class="small fw-semibold mb-1">No Historical Snapshots for ${esc((data && data.target_role) || 'This Role')}</div>
+          <div class="small text-muted">Upload revised resumes for the same target role to track readiness improvement over time.</div>
+        </div>
+      `;
+    }
+    if (timelineEl) timelineEl.innerHTML = '';
     return;
   }
 
-  canvas.style.display = '';
-  const labels = timeline.map(t => {
-    const d = new Date(t.date);
-    const datePart = d.toLocaleDateString('en-GB', { day:'2-digit', month:'short' });
-    const timePart = d.toLocaleTimeString('en-GB', { hour:'2-digit', minute:'2-digit' });
-    return `${datePart} ${timePart}`;
-  });
+  if (chartBox) chartBox.style.display = 'block';
+  if (emptyState) emptyState.style.display = 'none';
 
-  progressChartInstance = new Chart(canvas.getContext('2d'), {
+  const rawDelta =
+    typeof data.improvement === 'number'
+      ? data.improvement
+      : data.improvement &&
+          typeof data.improvement === 'object' &&
+          typeof data.improvement.overall_delta === 'number'
+        ? data.improvement.overall_delta
+        : NaN;
+  if (deltaBadge && timeline.length > 1 && Number.isFinite(rawDelta)) {
+    deltaBadge.style.display = 'inline-flex';
+    if (rawDelta > 0) {
+      deltaBadge.className = 'cp-pill cp-pill-success';
+      deltaBadge.textContent = `+${rawDelta.toFixed(1)}% change`;
+    } else if (rawDelta < 0) {
+      deltaBadge.className = 'cp-pill cp-pill-danger';
+      deltaBadge.textContent = `${rawDelta.toFixed(1)}% change`;
+    } else {
+      deltaBadge.className = 'cp-pill';
+      deltaBadge.textContent = '0.0% change';
+    }
+  } else if (deltaBadge) {
+    deltaBadge.style.display = 'none';
+  }
+
+  const canvas = document.getElementById('progressChart');
+  const ctx = canvas.getContext('2d');
+  const tokens = getThemeTokens();
+  if (progressChartInstance) progressChartInstance.destroy();
+
+  const labels = timeline.map((t) =>
+    new Date(t.date).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })
+  );
+
+  progressChartInstance = new Chart(ctx, {
     type: 'line',
     data: {
       labels,
       datasets: [
         {
-          label: 'Overall',
-          data:  timeline.map(t => t.overall_score),
-          borderColor: '#4f46e5',
-          backgroundColor: 'rgba(79,70,229,0.08)',
-          borderWidth: 2.5,
-          tension: 0.4,
+          label: 'Overall Readiness',
+          data: timeline.map((t) => t.overall_score),
+          borderColor: tokens.accent,
+          backgroundColor: tokens.accentSoft,
           fill: true,
-          pointBackgroundColor: '#4f46e5',
+          tension: 0.3,
+          borderWidth: 2,
           pointRadius: 4,
           pointHoverRadius: 6,
         },
         {
           label: 'Skill Match',
-          data:  timeline.map(t => t.skill_match_score),
-          borderColor: '#10b981',
-          backgroundColor: 'transparent',
-          borderWidth: 1.5,
-          tension: 0.4,
+          data: timeline.map((t) => t.skill_match_score),
+          borderColor: tokens.success,
+          borderDash: [4, 4],
+          borderWidth: 1.75,
+          tension: 0.3,
           pointRadius: 3,
-          borderDash: [4, 3],
+          fill: false,
         },
         {
-          label: 'Evidence',
-          data:  timeline.map(t => t.evidence_score),
-          borderColor: '#f59e0b',
-          backgroundColor: 'transparent',
-          borderWidth: 1.5,
-          tension: 0.4,
+          label: 'Experience',
+          data: timeline.map((t) => t.experience_score),
+          borderColor: tokens.info,
+          borderDash: [4, 4],
+          borderWidth: 1.75,
+          tension: 0.3,
           pointRadius: 3,
-          borderDash: [4, 3],
+          fill: false,
         },
       ],
     },
@@ -586,113 +878,60 @@ function renderProgressChart(data) {
       maintainAspectRatio: false,
       scales: {
         y: {
-          beginAtZero: true,
+          min: 0,
           max: 100,
-          ticks: { stepSize: 25, font: { size: 10 }, color: '#9ca3af' },
-          grid: { color: 'rgba(0,0,0,0.05)' },
+          ticks: {
+            color: tokens.textMuted,
+            callback: (v) => v + '%',
+            font: { size: 11, family: 'Inter, sans-serif' },
+          },
+          grid: { color: tokens.gridLine },
         },
         x: {
-          ticks: { font: { size: 10 }, color: '#9ca3af' },
-          grid:  { display: false },
+          ticks: {
+            color: tokens.textMuted,
+            font: { size: 11, family: 'Inter, sans-serif' },
+          },
+          grid: { display: false },
         },
       },
       plugins: {
         legend: {
-          position: 'top',
-          labels: { boxWidth: 12, font: { size: 10 }, padding: 10 },
+          position: 'bottom',
+          labels: {
+            color: tokens.textSecondary,
+            usePointStyle: true,
+            boxWidth: 8,
+            padding: 14,
+            font: { size: 11, family: 'Inter, sans-serif' },
+          },
         },
-        tooltip: { mode: 'index', intersect: false },
       },
-      interaction: { mode: 'nearest', axis: 'x', intersect: false },
     },
   });
-}
 
-function renderProgressTimeline(data) {
-  const el = document.getElementById('progressTimeline');
-  if (!el) return;
-
-  const timeline = data.timeline || [];
-
-  // Improvement banner
-  const impEl = document.getElementById('progressImprovement');
-  if (impEl && data.improvement !== undefined && data.improvement !== 0) {
-    const positive = data.improvement > 0;
-    impEl.innerHTML = `
-      <div class="d-flex align-items-center gap-2 p-2 rounded mb-2" style="background:${positive?'#d1fae5':'#fee2e2'};">
-        <i class="bi bi-${positive?'arrow-up':'arrow-down'}-circle text-${positive?'success':'danger'}"></i>
-        <span style="font-size:0.85rem;font-weight:600;color:${positive?'#065f46':'#991b1b'};">
-          ${positive?'+':''}${data.improvement}% overall improvement
-        </span>
-      </div>`;
-    impEl.style.display = '';
+  if (timelineEl) {
+    timelineEl.innerHTML = `
+      <div class="d-flex flex-column gap-2">
+        ${timeline
+          .slice(-4)
+          .reverse()
+          .map(
+            (t) => `
+            <div class="cp-list-row py-2 px-3 d-flex align-items-center justify-content-between gap-2 small">
+              <div>
+                <div class="fw-medium">${esc(t.target_role || data.target_role || 'Target Role')}</div>
+                <div class="text-muted">${new Date(t.date).toLocaleDateString('en-US', { year: 'numeric', month: 'short', day: 'numeric' })}</div>
+              </div>
+              <div class="text-end tabular-nums">
+                <span class="fw-bold">${Math.round(t.overall_score || 0)}%</span>
+                <div class="text-muted" style="font-size: 0.74rem;">Skills ${Math.round(t.skill_match_score || 0)}% &middot; Exp ${Math.round(t.experience_score || 0)}%</div>
+              </div>
+            </div>
+          `
+          )
+          .join('')}
+      </div>
+    `;
   }
-
-  if (!timeline.length) {
-    el.innerHTML = '<p class="text-muted text-center" style="font-size:0.83rem;">No progress data yet — re-visit after upskilling!</p>';
-    return;
-  }
-
-  // Show last 5 snapshots
-  el.innerHTML = timeline.slice(-5).reverse().map(t => {
-    const d = new Date(t.date);
-    const datePart = d.toLocaleDateString('en-GB', { day:'2-digit', month:'short', year:'2-digit' });
-    const timePart = d.toLocaleTimeString('en-GB', { hour:'2-digit', minute:'2-digit' });
-    const label = `${datePart} ${timePart}`;
-    const color = scoreColor(t.overall_score);
-    return `
-      <div class="timeline-row">
-        <span class="timeline-date">${label}</span>
-        <div class="timeline-bar-wrap">
-          <div class="timeline-bar-fill" style="width:${t.overall_score}%;background:${color};"></div>
-        </div>
-        <span class="timeline-score" style="color:${color};">${t.overall_score}%</span>
-      </div>`;
-  }).join('');
-}
-
-// ---------------------------------------------------------------------------
-// Utilities
-// ---------------------------------------------------------------------------
-function scoreColor(score) {
-  if (score >= 80) return '#10b981';
-  if (score >= 60) return '#3b82f6';
-  if (score >= 40) return '#f59e0b';
-  return '#ef4444';
-}
-
-function setText(id, text) {
-  const el = document.getElementById(id);
-  if (el) el.textContent = text;
-}
-
-function hideDashLoading() {
-  const overlay = document.getElementById('dashLoading');
-  if (overlay) {
-    overlay.style.opacity = '0';
-    overlay.style.transition = 'opacity 0.4s';
-    setTimeout(() => { overlay.style.display = 'none'; }, 400);
-  }
-}
-
-function showError(msg) {
-  const main = document.querySelector('.container.py-4');
-  if (main) {
-    const alert = document.createElement('div');
-    alert.className = 'alert alert-danger alert-dismissible d-flex align-items-center gap-2 mb-3';
-    alert.innerHTML = `
-      <i class="bi bi-exclamation-circle-fill"></i>
-      <div>${msg} <a href="/" class="alert-link">Upload a resume to get started →</a></div>
-      <button type="button" class="btn-close" data-bs-dismiss="alert"></button>`;
-    main.insertBefore(alert, main.firstChild);
-  }
-}
-
-function showToast(msg, type = 'info') {
-  const typeMap = { success:'success', danger:'danger', warning:'warning', info:'primary' };
-  const div = document.createElement('div');
-  div.className = `alert alert-${typeMap[type]||'secondary'} alert-dismissible toast-float`;
-  div.innerHTML = `${msg}<button type="button" class="btn-close" data-bs-dismiss="alert"></button>`;
-  document.body.appendChild(div);
-  setTimeout(() => div.remove(), 5000);
 }
