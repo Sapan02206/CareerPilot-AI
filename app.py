@@ -12,6 +12,7 @@ import uuid
 import threading
 from datetime import datetime
 from flask import Flask, render_template, request, jsonify, redirect, url_for, session
+from sqlalchemy.orm.attributes import flag_modified
 from werkzeug.utils import secure_filename
 
 if hasattr(sys.stdout, 'reconfigure'):
@@ -24,6 +25,7 @@ if hasattr(sys.stdout, 'reconfigure'):
 from config import Config
 from models import db, Resume, UserSession, ReadinessSnapshot, UserProject
 from modules.parser import ResumeParser
+from modules.project_extractor import normalize_project_title
 from modules.skill_extractor import SkillExtractor
 from modules.matcher import SkillMatcher
 from modules.recommender import SkillRecommender
@@ -246,6 +248,11 @@ def analyze():
         match_results = skill_matcher.match_skills(basic_skills, job_role)
 
         projects = UserProject.query.filter_by(session_id=user_session.session_id).all()
+        detected_projects = ResumeParser.extract_projects(cleaned_text, skill_extractor=skill_extractor)
+        detected_projects = _prepare_detected_projects_on_upload(
+            user_session.session_id, detected_projects, projects
+        )
+
         readiness_data = readiness_calculator.calculate_readiness(
             enriched_skills, match_results, [p.to_dict() for p in projects]
         )
@@ -270,7 +277,8 @@ def analyze():
 
         # Persist snapshot with full breakdown & ATS score into database
         _save_snapshot(user_session.session_id, job_role, readiness_data,
-                       enriched_skills, match_results, ats_score=ats_result)
+                       enriched_skills, match_results, ats_score=ats_result,
+                       detected_projects=detected_projects)
 
         db.session.commit()
 
@@ -338,6 +346,10 @@ def dashboard():
             match_results = skill_matcher.match_skills(basic_skills, target_role)
 
             projects = UserProject.query.filter_by(session_id=user_session.session_id).all()
+            detected_projects = ResumeParser.extract_projects(resume_text, skill_extractor=skill_extractor)
+            detected_projects = _prepare_detected_projects_on_upload(
+                user_session.session_id, detected_projects, projects
+            )
             readiness_data = readiness_calculator.calculate_readiness(
                 enriched_skills, match_results, [p.to_dict() for p in projects]
             )
@@ -346,10 +358,12 @@ def dashboard():
             ats_result = ats_scorer.score(resume_text, required_keywords, target_role)
 
             _save_snapshot(user_session.session_id, target_role, readiness_data,
-                           enriched_skills, match_results, ats_score=ats_result)
+                           enriched_skills, match_results, ats_score=ats_result,
+                           detected_projects=detected_projects)
 
             return _dashboard_response(readiness_data, target_role,
-                                       user_session.session_id, cached=False, ats_score=ats_result)
+                                       user_session.session_id, cached=False, ats_score=ats_result,
+                                       detected_projects=detected_projects)
 
         if not latest or not latest.snapshot_data:
             return jsonify({'error': 'No resume data found. Please upload a resume first.',
@@ -363,6 +377,9 @@ def dashboard():
                             'redirect': '/'}), 400
 
         projects = UserProject.query.filter_by(session_id=user_session.session_id).all()
+        detected_projects = _sync_detected_projects(
+            latest.snapshot_data.get('detected_projects', []), projects
+        )
         readiness_data = readiness_calculator.calculate_readiness(
             enriched_skills, match_results, [p.to_dict() for p in projects]
         )
@@ -376,10 +393,12 @@ def dashboard():
         # unchanged. Identical page-refresh reloads produce no duplicate row.
         if _readiness_changed(readiness_data, latest):
             _save_snapshot(user_session.session_id, target_role, readiness_data,
-                           enriched_skills, match_results, ats_score=ats_score)
+                           enriched_skills, match_results, ats_score=ats_score,
+                           detected_projects=detected_projects)
 
         return _dashboard_response(readiness_data, target_role,
-                                   user_session.session_id, cached=True, ats_score=ats_score)
+                                   user_session.session_id, cached=True, ats_score=ats_score,
+                                   detected_projects=detected_projects)
 
     except Exception as e:
         return jsonify({'error': f'Dashboard failed: {str(e)}'}), 500
@@ -416,7 +435,80 @@ def _readiness_changed(new_data: dict, latest_snapshot) -> bool:
     return False
 
 
-def _save_snapshot(session_id, target_role, readiness_data, enriched_skills, match_results, ats_score=None):
+def _prepare_detected_projects_on_upload(session_id: str, detected_projects: list,
+                                         saved_projects: list) -> list:
+    """Reconcile freshly extracted resume projects with existing saved or dismissed items in this session."""
+    if not detected_projects:
+        return []
+
+    saved_by_norm = {
+        normalize_project_title(p.title): p.id
+        for p in saved_projects
+        if getattr(p, 'title', None)
+    }
+
+    saved_by_id = {p.id: p for p in saved_projects}
+    dismissed_norms = set()
+    added_by_id = {}
+    prior_snaps = ReadinessSnapshot.query.filter_by(session_id=session_id).order_by(
+        ReadinessSnapshot.created_at.desc()
+    ).limit(10).all()
+    for snap in prior_snaps:
+        for item in (snap.snapshot_data or {}).get('detected_projects', []):
+            if item.get('status') == 'dismissed' and item.get('title'):
+                dismissed_norms.add(normalize_project_title(item['title']))
+            elif item.get('status') == 'added' and item.get('id') and item.get('saved_project_id') in saved_by_id:
+                added_by_id.setdefault(item['id'], item['saved_project_id'])
+
+    reconciled = []
+    for item in detected_projects:
+        entry = dict(item)
+        norm = normalize_project_title(entry.get('title', ''))
+        if norm in saved_by_norm:
+            entry['status'] = 'added'
+            entry['saved_project_id'] = saved_by_norm[norm]
+        elif entry.get('id') in added_by_id:
+            entry['status'] = 'added'
+            entry['saved_project_id'] = added_by_id[entry['id']]
+        elif norm in dismissed_norms:
+            entry['status'] = 'dismissed'
+        else:
+            entry['status'] = 'pending'
+        reconciled.append(entry)
+    return reconciled
+
+
+def _sync_detected_projects(detected_projects: list, saved_projects: list) -> list:
+    """Sync detected project statuses against currently saved UserProject records."""
+    if not detected_projects:
+        return []
+
+    saved_by_norm = {
+        normalize_project_title(p.title): p.id
+        for p in saved_projects
+        if getattr(p, 'title', None)
+    }
+    saved_ids = {p.id for p in saved_projects}
+
+    synced = []
+    for item in detected_projects:
+        entry = dict(item)
+        norm = normalize_project_title(entry.get('title', ''))
+        saved_id = entry.get('saved_project_id')
+        if norm in saved_by_norm:
+            entry['status'] = 'added'
+            entry['saved_project_id'] = saved_by_norm[norm]
+        elif saved_id in saved_ids:
+            entry['status'] = 'added'
+        elif entry.get('status') == 'added':
+            entry['status'] = 'pending'
+            entry.pop('saved_project_id', None)
+        synced.append(entry)
+    return synced
+
+
+def _save_snapshot(session_id, target_role, readiness_data, enriched_skills, match_results,
+                   ats_score=None, detected_projects=None):
     """Persist a ReadinessSnapshot to the database."""
     snap_data = {
         'breakdown': readiness_data['breakdown'],
@@ -427,6 +519,8 @@ def _save_snapshot(session_id, target_role, readiness_data, enriched_skills, mat
     }
     if ats_score is not None:
         snap_data['ats_score'] = ats_score
+    if detected_projects is not None:
+        snap_data['detected_projects'] = detected_projects
 
     snap = ReadinessSnapshot(
         session_id=session_id,
@@ -442,7 +536,8 @@ def _save_snapshot(session_id, target_role, readiness_data, enriched_skills, mat
     return snap
 
 
-def _dashboard_response(readiness_data, target_role, session_id, cached=False, ats_score=None):
+def _dashboard_response(readiness_data, target_role, session_id, cached=False,
+                        ats_score=None, detected_projects=None):
     """Build the standard dashboard JSON response."""
     resp = {
         'readiness': {
@@ -457,6 +552,7 @@ def _dashboard_response(readiness_data, target_role, session_id, cached=False, a
         'target_role': target_role,
         'session_id': session_id,
         'cached': cached,
+        'detected_projects': detected_projects if detected_projects is not None else [],
     }
     if ats_score is not None:
         resp['ats_score'] = ats_score
@@ -538,6 +634,162 @@ def delete_project(project_id):
         db.session.commit()
         return jsonify({'success': True, 'message': 'Project deleted'})
     except Exception as e:
+        return jsonify({'error': str(e)}), 500
+
+
+@app.route('/api/detected-projects/confirm', methods=['POST'])
+def confirm_detected_project():
+    """Confirm (with optional user edits) a resume-detected project and save it to UserProject."""
+    try:
+        user_session = get_or_create_session()
+        data = request.get_json(silent=True) or {}
+        detected_id = (data.get('detected_id') or '').strip()
+        if not detected_id:
+            return jsonify({'error': 'detected_id is required'}), 400
+
+        latest = ReadinessSnapshot.query.filter_by(
+            session_id=user_session.session_id
+        ).order_by(ReadinessSnapshot.created_at.desc()).first()
+        if not latest or not latest.snapshot_data:
+            return jsonify({'error': 'No active resume analysis found for session'}), 404
+
+        snap_data = dict(latest.snapshot_data)
+        detected_list = [dict(p) for p in snap_data.get('detected_projects', [])]
+        target_idx = next((i for i, p in enumerate(detected_list) if p.get('id') == detected_id), None)
+        if target_idx is None:
+            return jsonify({'error': 'Detected project not found in current session'}), 404
+
+        detected_item = detected_list[target_idx]
+
+        def parse_date(s):
+            return datetime.strptime(s, '%Y-%m-%d').date() if s else None
+
+        title = (data.get('title') if data.get('title') is not None else detected_item.get('title', '')).strip()
+        if not title:
+            return jsonify({'error': 'title is required'}), 400
+
+        description = data.get('description') if data.get('description') is not None else detected_item.get('description')
+        raw_skills = data.get('skills_used') if data.get('skills_used') is not None else detected_item.get('skills_used', [])
+        if isinstance(raw_skills, str):
+            skills_used = [s.strip() for s in raw_skills.split(',') if s.strip()]
+        else:
+            skills_used = [str(s).strip() for s in (raw_skills or []) if str(s).strip()]
+
+        project_url = data.get('project_url') if 'project_url' in data else detected_item.get('project_url')
+        if project_url:
+            project_url = str(project_url).strip() or None
+
+        existing_projects = UserProject.query.filter_by(session_id=user_session.session_id).all()
+        target_norms = {
+            normalize_project_title(title),
+            normalize_project_title(detected_item.get('title', '')),
+        }
+        duplicate = None
+        for ep in existing_projects:
+            if ep.id == detected_item.get('saved_project_id') or normalize_project_title(ep.title) in target_norms:
+                duplicate = ep
+                break
+
+        if duplicate is not None:
+            detected_item['status'] = 'added'
+            detected_item['saved_project_id'] = duplicate.id
+            detected_list[target_idx] = detected_item
+            snap_data['detected_projects'] = detected_list
+            latest.snapshot_data = snap_data
+            flag_modified(latest, 'snapshot_data')
+            db.session.commit()
+            return jsonify({
+                'success': True,
+                'duplicate': True,
+                'project': duplicate.to_dict(),
+                'message': 'Project already exists in your portfolio'
+            }), 200
+
+        project = UserProject(
+            session_id=user_session.session_id,
+            title=title,
+            description=description,
+            skills_used=skills_used,
+            start_date=parse_date(data.get('start_date')),
+            end_date=parse_date(data.get('end_date')),
+            project_url=project_url,
+        )
+        db.session.add(project)
+        db.session.flush()
+
+        detected_item['status'] = 'added'
+        detected_item['saved_project_id'] = project.id
+        detected_item['title'] = title
+        detected_item['description'] = description
+        detected_item['skills_used'] = skills_used
+        detected_item['project_url'] = project_url
+        detected_list[target_idx] = detected_item
+        snap_data['detected_projects'] = detected_list
+        latest.snapshot_data = snap_data
+        flag_modified(latest, 'snapshot_data')
+        db.session.commit()
+
+        enriched_skills = snap_data.get('enriched_skills', [])
+        match_results = snap_data.get('match_results', {})
+        all_projects = UserProject.query.filter_by(session_id=user_session.session_id).all()
+        readiness_preview = None
+        if enriched_skills and match_results:
+            readiness_preview = readiness_calculator.calculate_readiness(
+                enriched_skills, match_results, [p.to_dict() for p in all_projects]
+            )
+
+        resp = {
+            'success': True,
+            'duplicate': False,
+            'project': project.to_dict(),
+            'message': 'Project confirmed and added to portfolio'
+        }
+        if readiness_preview is not None:
+            resp['readiness'] = {
+                'overall_score': readiness_preview['overall_score'],
+                'skill_match_score': readiness_preview['skill_match_score'],
+                'experience_score': readiness_preview['experience_score'],
+                'evidence_score': readiness_preview['evidence_score'],
+            }
+        return jsonify(resp), 201
+
+    except Exception as e:
+        db.session.rollback()
+        return jsonify({'error': str(e)}), 500
+
+
+@app.route('/api/detected-projects/dismiss', methods=['POST'])
+def dismiss_detected_project():
+    """Dismiss a resume-detected project so it is hidden and excluded from Portfolio Evidence."""
+    try:
+        user_session = get_or_create_session()
+        data = request.get_json(silent=True) or {}
+        detected_id = (data.get('detected_id') or '').strip()
+        if not detected_id:
+            return jsonify({'error': 'detected_id is required'}), 400
+
+        latest = ReadinessSnapshot.query.filter_by(
+            session_id=user_session.session_id
+        ).order_by(ReadinessSnapshot.created_at.desc()).first()
+        if not latest or not latest.snapshot_data:
+            return jsonify({'error': 'No active resume analysis found for session'}), 404
+
+        snap_data = dict(latest.snapshot_data)
+        detected_list = [dict(p) for p in snap_data.get('detected_projects', [])]
+        target_idx = next((i for i, p in enumerate(detected_list) if p.get('id') == detected_id), None)
+        if target_idx is None:
+            return jsonify({'error': 'Detected project not found in current session'}), 404
+
+        detected_list[target_idx]['status'] = 'dismissed'
+        snap_data['detected_projects'] = detected_list
+        latest.snapshot_data = snap_data
+        flag_modified(latest, 'snapshot_data')
+        db.session.commit()
+
+        return jsonify({'success': True, 'detected_id': detected_id, 'status': 'dismissed'}), 200
+
+    except Exception as e:
+        db.session.rollback()
         return jsonify({'error': str(e)}), 500
 
 

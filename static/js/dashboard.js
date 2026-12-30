@@ -67,6 +67,20 @@ document.addEventListener('DOMContentLoaded', () => {
     saveProjBtn.addEventListener('click', saveProject);
   }
 
+  const projectModalEl = document.getElementById('addProjectModal');
+  if (projectModalEl) {
+    projectModalEl.addEventListener('hidden.bs.modal', () => {
+      const detIdEl = document.getElementById('projDetectedId');
+      if (detIdEl) detIdEl.value = '';
+      const labelEl = document.getElementById('addProjectModalLabel');
+      if (labelEl) {
+        labelEl.innerHTML = '<i class="bi bi-folder-plus me-2" style="color: var(--cp-accent);"></i>Add Portfolio Project';
+      }
+      const btnEl = document.getElementById('saveProjectBtn');
+      if (btnEl) btnEl.textContent = 'Save Project';
+    });
+  }
+
   // Re-render canvas/charts when theme switches without re-fetching APIs
   window.addEventListener('careerpilot:themechange', () => {
     if (lastDashboardData && lastDashboardData.readiness) {
@@ -224,6 +238,7 @@ function renderDashboard(data) {
   renderBreakdown(r);
   renderSkillsAnalysis(gaps);
   renderRecommendations(data.recommendations || []);
+  renderDetectedProjects(data.detected_projects || []);
 }
 
 function drawScoreRing(score) {
@@ -629,6 +644,197 @@ function renderATSCard(ats) {
   `;
 }
 
+function renderDetectedProjects(detectedProjects) {
+  const banner = document.getElementById('detectedProjectsBanner');
+  const bannerText = document.getElementById('detectedProjectsBannerText');
+  const section = document.getElementById('detectedProjectsSection');
+  const badge = document.getElementById('detectedProjectsCountBadge');
+  const container = document.getElementById('detectedProjectsList');
+  if (!section || !container) return;
+
+  const visibleItems = (detectedProjects || []).filter((p) => p && p.status !== 'dismissed');
+  const pendingItems = visibleItems.filter((p) => p.status === 'pending');
+
+  if (visibleItems.length === 0) {
+    if (banner) banner.style.display = 'none';
+    section.style.display = 'none';
+    container.innerHTML = '';
+    return;
+  }
+
+  section.style.display = 'block';
+  if (badge) {
+    if (pendingItems.length > 0) {
+      badge.className = 'cp-pill cp-pill-info';
+      badge.textContent = `${pendingItems.length} pending review`;
+    } else {
+      badge.className = 'cp-pill cp-pill-success';
+      badge.textContent = `${visibleItems.length} confirmed`;
+    }
+  }
+
+  if (banner) {
+    if (pendingItems.length > 0) {
+      banner.style.display = 'flex';
+      if (bannerText) {
+        const noun = pendingItems.length === 1 ? 'project' : 'projects';
+        bannerText.textContent = `${pendingItems.length} ${noun} detected from your uploaded resume. Confirm below to include in Portfolio Evidence (unconfirmed projects are excluded).`;
+      }
+    } else {
+      banner.style.display = 'none';
+    }
+  }
+
+  container.innerHTML = `
+    <div class="row g-3">
+      ${visibleItems
+        .map((p) => {
+          const isAdded = p.status === 'added';
+          const cat = p.category || 'Personal';
+          const catClass =
+            cat === 'Professional' ? 'cp-pill-accent' : cat === 'Academic' ? 'cp-pill-info' : '';
+          const skills = (p.skills_used || [])
+            .map((s) => `<span class="cp-skill-chip">${esc(s)}</span>`)
+            .join('');
+          const safeGithub =
+            p.github_url && /^https?:\/\//i.test(p.github_url) ? esc(p.github_url) : '';
+          const safeLive =
+            p.live_url && /^https?:\/\//i.test(p.live_url) ? esc(p.live_url) : '';
+
+          return `
+            <div class="col-md-6" data-detected-id="${esc(p.id)}">
+              <div class="cp-list-row h-100 d-flex flex-column justify-content-between gap-2">
+                <div>
+                  <div class="d-flex justify-content-between align-items-start gap-2 mb-1 flex-wrap">
+                    <div class="fw-semibold">${esc(p.title)}</div>
+                    <div class="d-flex align-items-center gap-1 flex-wrap">
+                      <span class="cp-pill ${catClass}">${esc(cat)} Project</span>
+                      ${isAdded ? '<span class="cp-pill cp-pill-success"><i class="bi bi-check-circle-fill"></i> Added</span>' : ''}
+                    </div>
+                  </div>
+                  ${p.description ? `<p class="small text-muted mb-2">${esc(p.description)}</p>` : '<p class="small text-muted fst-italic mb-2">No description detected &mdash; use Edit Details to add context.</p>'}
+                  ${skills ? `<div class="cp-skill-grid mb-2">${skills}</div>` : '<div class="small text-muted mb-2">No recognized technologies tagged.</div>'}
+                  ${
+                    safeGithub || safeLive
+                      ? `<div class="d-flex flex-wrap gap-3 small mb-2">
+                          ${safeGithub ? `<a href="${safeGithub}" target="_blank" rel="noopener noreferrer" class="fw-medium"><i class="bi bi-github me-1"></i>GitHub Repository</a>` : ''}
+                          ${safeLive ? `<a href="${safeLive}" target="_blank" rel="noopener noreferrer" class="fw-medium"><i class="bi bi-box-arrow-up-right me-1"></i>Live Demo</a>` : ''}
+                        </div>`
+                      : ''
+                  }
+                </div>
+                <div class="d-flex align-items-center justify-content-end gap-2 flex-wrap pt-2" style="border-top: 1px solid var(--cp-border-subtle);">
+                  ${
+                    isAdded
+                      ? `<span class="small text-muted"><i class="bi bi-check2-circle me-1" style="color: var(--cp-success);"></i>Included in Portfolio Projects</span>`
+                      : `
+                        <button type="button" class="cp-btn cp-btn-danger-ghost cp-btn-sm" onclick="dismissDetectedProject('${esc(p.id)}')">
+                          <i class="bi bi-x-lg"></i> Dismiss
+                        </button>
+                        <button type="button" class="cp-btn cp-btn-secondary cp-btn-sm" onclick="openEditDetectedProject('${esc(p.id)}')">
+                          <i class="bi bi-pencil"></i> Edit Details
+                        </button>
+                        <button type="button" class="cp-btn cp-btn-primary cp-btn-sm" onclick="confirmDetectedProject('${esc(p.id)}')">
+                          <i class="bi bi-plus-circle"></i> Add to Portfolio
+                        </button>
+                      `
+                  }
+                </div>
+              </div>
+            </div>
+          `;
+        })
+        .join('')}
+    </div>
+  `;
+}
+
+function getDetectedProjectById(detectedId) {
+  const list = (lastDashboardData && lastDashboardData.detected_projects) || [];
+  return list.find((p) => p && p.id === detectedId) || null;
+}
+
+function openEditDetectedProject(detectedId) {
+  const item = getDetectedProjectById(detectedId);
+  if (!item) return;
+
+  const detIdEl = document.getElementById('projDetectedId');
+  const titleEl = document.getElementById('projTitle');
+  const descEl = document.getElementById('projDesc');
+  const skillsEl = document.getElementById('projSkills');
+  const startEl = document.getElementById('projStart');
+  const endEl = document.getElementById('projEnd');
+  const urlEl = document.getElementById('projUrl');
+  const labelEl = document.getElementById('addProjectModalLabel');
+  const btnEl = document.getElementById('saveProjectBtn');
+
+  if (detIdEl) detIdEl.value = detectedId;
+  if (titleEl) titleEl.value = item.title || '';
+  if (descEl) descEl.value = item.description || '';
+  if (skillsEl) skillsEl.value = (item.skills_used || []).join(', ');
+  if (startEl) startEl.value = '';
+  if (endEl) endEl.value = '';
+  if (urlEl) urlEl.value = item.project_url || item.live_url || item.github_url || '';
+  if (labelEl) {
+    labelEl.innerHTML = '<i class="bi bi-pencil-square me-2" style="color: var(--cp-accent);"></i>Review &amp; Edit Detected Project';
+  }
+  if (btnEl) btnEl.textContent = 'Confirm & Add to Portfolio';
+
+  const modalEl = document.getElementById('addProjectModal');
+  const modal = bootstrap.Modal.getOrCreateInstance(modalEl);
+  modal.show();
+}
+
+async function confirmDetectedProject(detectedId) {
+  const item = getDetectedProjectById(detectedId);
+  if (!item) return;
+  try {
+    const res = await fetch('/api/detected-projects/confirm', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ detected_id: detectedId }),
+    });
+    const payload = await res.json();
+    if (!res.ok) {
+      showToast(payload.error || 'Could not add detected project.', 'danger');
+      return;
+    }
+    showToast(
+      payload.duplicate
+        ? 'Project is already in your portfolio.'
+        : 'Project confirmed and Evidence score updated.',
+      payload.duplicate ? 'info' : 'success'
+    );
+    await loadDashboard();
+  } catch (_) {
+    showToast('Network error while confirming project.', 'danger');
+  }
+}
+
+async function dismissDetectedProject(detectedId) {
+  try {
+    const res = await fetch('/api/detected-projects/dismiss', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ detected_id: detectedId }),
+    });
+    const payload = await res.json();
+    if (!res.ok) {
+      showToast(payload.error || 'Could not dismiss project.', 'danger');
+      return;
+    }
+    if (lastDashboardData && Array.isArray(lastDashboardData.detected_projects)) {
+      lastDashboardData.detected_projects = lastDashboardData.detected_projects.map((p) =>
+        p && p.id === detectedId ? { ...p, status: 'dismissed' } : p
+      );
+      renderDetectedProjects(lastDashboardData.detected_projects);
+    }
+    showToast('Detected project dismissed.', 'info');
+  } catch (_) {
+    showToast('Network error while dismissing project.', 'danger');
+  }
+}
+
 async function loadProjects() {
   try {
     const res = await fetch('/api/projects');
@@ -693,6 +899,7 @@ function renderProjects(projects) {
 }
 
 async function saveProject() {
+  const detectedId = ((document.getElementById('projDetectedId') || {}).value || '').trim();
   const titleEl = document.getElementById('projTitle');
   const title = (titleEl.value || '').trim();
   if (!title) {
@@ -718,25 +925,37 @@ async function saveProject() {
   saveBtn.disabled = true;
 
   try {
-    const res = await fetch('/api/projects', {
+    const endpoint = detectedId ? '/api/detected-projects/confirm' : '/api/projects';
+    const bodyPayload = {
+      title,
+      description: desc,
+      skills_used: skillsList,
+      start_date: startDate,
+      end_date: endDate,
+      project_url: url,
+    };
+    if (detectedId) bodyPayload.detected_id = detectedId;
+
+    const res = await fetch(endpoint, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        title,
-        description: desc,
-        skills_used: skillsList,
-        start_date: startDate,
-        end_date: endDate,
-        project_url: url,
-      }),
+      body: JSON.stringify(bodyPayload),
     });
 
     if (res.ok) {
+      const payload = await res.json();
       const modalEl = document.getElementById('addProjectModal');
       const modal = bootstrap.Modal.getInstance(modalEl);
       if (modal) modal.hide();
       document.getElementById('projectForm').reset();
-      showToast('Project added and Evidence score updated.', 'success');
+      const detIdEl = document.getElementById('projDetectedId');
+      if (detIdEl) detIdEl.value = '';
+      showToast(
+        payload.duplicate
+          ? 'Project is already in your portfolio.'
+          : 'Project added and Evidence score updated.',
+        payload.duplicate ? 'info' : 'success'
+      );
       await loadDashboard();
     } else {
       const err = await res.json();

@@ -6,7 +6,10 @@ except ImportError:
     _PYPDF_ATTR = "PyPDF2"
 import docx
 import re
-from typing import Optional
+from typing import Dict, List, Optional
+from modules.project_extractor import ResumeProjectExtractor
+
+_project_extractor = ResumeProjectExtractor()
 
 class ResumeParser:
     """Extract and clean text from resume documents"""
@@ -130,3 +133,8 @@ class ResumeParser:
                 sections[section_name] = True
         
         return sections
+
+    @staticmethod
+    def extract_projects(text: str, skill_extractor=None) -> List[Dict]:
+        """Extract structured project candidates from cleaned resume text."""
+        return _project_extractor.extract_projects(text, skill_extractor=skill_extractor)
