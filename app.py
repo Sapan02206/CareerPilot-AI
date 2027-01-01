@@ -597,15 +597,18 @@ def manage_projects():
                             'total': len(projects)})
 
         data = request.get_json(silent=True) or {}
-        if not data.get('title'):
+        title = (data.get('title') or '').strip() if isinstance(data.get('title'), str) else ''
+        if not title:
             return jsonify({'error': 'title is required'}), 400
+        if len(title) > 255:
+            return jsonify({'error': 'Project title must be 255 characters or fewer'}), 400
 
         def parse_date(s):
             return datetime.strptime(s, '%Y-%m-%d').date() if s else None
 
         project = UserProject(
             session_id=user_session.session_id,
-            title=data['title'],
+            title=title,
             description=data.get('description'),
             skills_used=data.get('skills_used', []),
             start_date=parse_date(data.get('start_date')),
@@ -664,9 +667,12 @@ def confirm_detected_project():
         def parse_date(s):
             return datetime.strptime(s, '%Y-%m-%d').date() if s else None
 
-        title = (data.get('title') if data.get('title') is not None else detected_item.get('title', '')).strip()
+        raw_title = data.get('title') if data.get('title') is not None else detected_item.get('title', '')
+        title = raw_title.strip() if isinstance(raw_title, str) else ''
         if not title:
             return jsonify({'error': 'title is required'}), 400
+        if len(title) > 255:
+            return jsonify({'error': 'Project title must be 255 characters or fewer'}), 400
 
         description = data.get('description') if data.get('description') is not None else detected_item.get('description')
         raw_skills = data.get('skills_used') if data.get('skills_used') is not None else detected_item.get('skills_used', [])

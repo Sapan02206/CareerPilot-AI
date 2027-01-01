@@ -19,6 +19,7 @@ import io
 import os
 import sys
 import tempfile
+from datetime import datetime
 import docx
 import pytest
 from sqlalchemy import create_engine
@@ -27,7 +28,7 @@ PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if PROJECT_ROOT not in sys.path:
     sys.path.insert(0, PROJECT_ROOT)
 
-from app import app, db, skill_extractor
+from app import app, ats_scorer, db, skill_extractor
 from models import ReadinessSnapshot, UserProject
 from modules.parser import ResumeParser
 from modules.project_extractor import ResumeProjectExtractor
@@ -430,3 +431,232 @@ Analytics CLI — Personal Project
         dash_a_after = isolated_client.get("/dashboard").get_json()
         assert dash_a_after["readiness"]["evidence_score"] == 0.0
         assert isolated_client.get("/api/projects").get_json()["total"] == 0
+
+
+def _make_minimal_pdf(lines: list[str]) -> io.BytesIO:
+    """Create a valid single-page PDF in memory containing the supplied ASCII text lines."""
+    def _pdf_esc(s: str) -> str:
+        return s.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+
+    content_ops = ["BT", "/F1 10 Tf", "50 760 Td"]
+    for idx, ln in enumerate(lines):
+        if idx > 0:
+            content_ops.append("0 -14 Td")
+        content_ops.append(f"({_pdf_esc(ln)}) Tj")
+    content_ops.append("ET")
+    stream_bytes = "\n".join(content_ops).encode("cp1252", errors="ignore")
+
+    objs = [
+        b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n",
+        b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n",
+        b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] "
+        b"/Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>\nendobj\n",
+        b"4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>\nendobj\n",
+        (
+            f"5 0 obj\n<< /Length {len(stream_bytes)} >>\nstream\n".encode("ascii")
+            + stream_bytes
+            + b"\nendstream\nendobj\n"
+        ),
+    ]
+    buf = io.BytesIO()
+    buf.write(b"%PDF-1.4\n")
+    offsets = [0]
+    for obj in objs:
+        offsets.append(buf.tell())
+        buf.write(obj)
+    xref_pos = buf.tell()
+    buf.write(f"xref\n0 {len(objs) + 1}\n0000000000 65535 f \n".encode("ascii"))
+    for off in offsets[1:]:
+        buf.write(f"{off:010d} 00000 n \n".encode("ascii"))
+    buf.write(
+        f"trailer\n<< /Size {len(objs) + 1} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n".encode("ascii")
+    )
+    buf.seek(0)
+    return buf
+
+
+MANAS_RESUME_TEXT = """Manas Ajaykumar Choksi
+choksimanas2212@gmail.com
+PROFILE +91 9586673394 github.com/choksi2212 linkedin.com/manas-choksi
+AI/ML-focused Computer Engineering student specializing in security-centric systems.
+EDUCATION
+• Madhuben and Bhanubhai Patel Institute of Technology
+B.Tech - Computer Engineering; GPA: 8.06/10 Anand, India
+July 2021 – June 2025
+SKILLS
+• Core: Python, Go, JavaScript, Machine Learning, Deep Learning, FastAPI, Flask, REST APIs, Microservices
+EXPERIENCE
+• Aerial Sensing
+Software Engineer (Part-time) Remote
+June 2026 – Present
+- Developed Microservices for Waiver Application Generation, Flight Log Analytics, and Accuracy Suite for Flights
+- Worked on integrating FAA APIs for Flight Log Analytics and Waiver Application Generation
+- Paired the AI/ML models for Flight Log Analytics and the Accuracy Suite with the Microservices
+• IEEE Computer Society Bangalore – Mentor (IAMPro Internship Program)
+Mentor Remote
+April 2026 – September 2026
+- Mentored 3 teams through end-to-end AI/ML & Full-Stack project development lifecycle
+- Guided teams in system architecture design, model selection, and integrating ML models
+PROJECTS
+• GhostKey — Biometric Authentication Extension (Keystroke Dynamics, Voice Biometrics, Deep Learning):
+Chrome extension with multi-modal behavioral authentication achieving 97.8% Accuracy, <0.1% False Acceptance Rate &
+<50ms Latency using Keystroke Dynamics & Voice Authentication, client-side ML inference, and GDPR/CCPA-compliant local
+storage.
+• GhostEncoder, GhostVoice & GhostSecurity (JavaScript): Three published zero-dependency npm libraries powering
+GhostKey: a deep learning autoencoder for keystroke dynamics authentication, a voice biometrics library
+with anti-spoofing, and an AES-256-CCM cryptographic library. Tech: JavaScript (2025)
+• zdh (Go): A complete HTTP/2 server implemented from the RFC with zero dependencies beyond the Go standard library -
+frames, streams, flow control, HPACK & Huffman coding, TLS/ALPN, and Rapid Reset defense. Tech: Go (2026)
+• SEVER (Python): Attack-path interdiction agent built for Graph Hacks (WeMakeDevs & FalkorDB) with
+collateral-ranked cut plans and human approval gate. Tech: FalkorDB, LangGraph, FastAPI (2026)
+• Open UML (TypeScript): Offline-first PlantUML diagram editor with a bundled JRE, live preview rendering,
+SVG/PNG/PDF export, and CI installers. Tech: Electron, React, Monaco Editor (2026)
+HONORS AND AWARDS
+• Won the Package Killer Track and a $100 Prize at the Zero Dependency Hackathon, a 72-hour hackathon held
+August 28–31: (August 2026)
+• Secured 1st Position at Calcutta Hacks DUALITY AI Track Hackathon held by Techno India University,
+Kolkata: (December 2025)
+• Secured 1st Runner-Up Position at Samartha 2025 Hackathon at Mohan Babu University, Tirupati: (October 2025)
+"""
+
+
+class TestManasResumeRegression:
+    """Regression suite covering GhostKey title overflow, awards false positives, part-time vs mentor classification, and PDF email ATS detection."""
+
+    def test_manas_projects_split_independently_and_never_exceed_255_chars(self):
+        cleaned = ResumeParser.clean_text(MANAS_RESUME_TEXT)
+        projects = ResumeParser.extract_projects(cleaned, skill_extractor=skill_extractor)
+
+        assert len(projects) == 5
+        titles = [p["title"] for p in projects]
+
+        assert all(len(t) <= 255 for t in titles)
+        assert titles[0].startswith("GhostKey")
+        assert "zdh" not in titles[0] and "SEVER" not in titles[0] and "Open UML" not in titles[0]
+        assert "Chrome extension" in projects[0]["description"]
+
+        assert titles[1] == "GhostEncoder, GhostVoice & GhostSecurity"
+        assert "npm libraries" in projects[1]["description"].lower()
+        assert titles[2] == "zdh"
+        assert "HTTP/2 server" in projects[2]["description"]
+        assert titles[3] == "SEVER"
+        assert "Attack-path interdiction" in projects[3]["description"]
+        assert titles[4] == "Open UML"
+        assert "PlantUML" in projects[4]["description"]
+
+        # Distinct non-empty descriptions for every independent project
+        assert len({p["description"] for p in projects}) == 5
+
+    def test_awards_cities_and_hackathon_dates_not_classified_as_projects(self):
+        cleaned = ResumeParser.clean_text(MANAS_RESUME_TEXT)
+        projects = ResumeParser.extract_projects(cleaned, skill_extractor=skill_extractor)
+        lowered_titles = [p["title"].lower() for p in projects]
+
+        for forbidden in ("honors", "awards", "kolkata", "august 28", "tirupati", "samartha", "hackathon"):
+            assert not any(forbidden in t for t in lowered_titles), f"Unexpected false project matching {forbidden}: {lowered_titles}"
+
+    def test_ghostkey_confirms_and_deduplicates_without_db_truncation_error(self, isolated_client):
+        resp = isolated_client.post(
+            "/analyze",
+            data={
+                "resume": (_make_docx(MANAS_RESUME_TEXT), "manas_resume.docx"),
+                "job_role": "AI Engineer",
+            },
+            content_type="multipart/form-data",
+        )
+        assert resp.status_code == 302
+
+        dash = isolated_client.get("/dashboard").get_json()
+        assert len(dash["detected_projects"]) == 5
+        ghostkey = dash["detected_projects"][0]
+        assert ghostkey["title"].startswith("GhostKey")
+        assert len(ghostkey["title"]) <= 255
+
+        # Confirm GhostKey -> succeeds (HTTP 201), no StringDataRightTruncation
+        c1 = isolated_client.post("/api/detected-projects/confirm", json={"detected_id": ghostkey["id"]})
+        assert c1.status_code == 201
+        c1_data = c1.get_json()
+        assert c1_data["duplicate"] is False
+        assert c1_data["project"]["title"] == ghostkey["title"]
+
+        # Second confirmation does not duplicate
+        c2 = isolated_client.post("/api/detected-projects/confirm", json={"detected_id": ghostkey["id"]})
+        assert c2.status_code == 200
+        assert c2.get_json()["duplicate"] is True
+
+        with app.app_context():
+            assert UserProject.query.count() == 1
+
+        # Re-uploading same resume preserves 'added' status and prevents duplicates
+        isolated_client.post(
+            "/analyze",
+            data={
+                "resume": (_make_docx(MANAS_RESUME_TEXT), "manas_resume_v2.docx"),
+                "job_role": "AI Engineer",
+            },
+            content_type="multipart/form-data",
+        )
+        dash_reupload = isolated_client.get("/dashboard").get_json()
+        assert dash_reupload["detected_projects"][0]["status"] == "added"
+        assert isolated_client.get("/api/projects").get_json()["total"] == 1
+
+    def test_part_time_software_engineer_counted_and_mentor_role_excluded(self):
+        cleaned = ResumeParser.clean_text(MANAS_RESUME_TEXT)
+        ref = datetime(2026, 12, 31)
+        enriched = skill_extractor.extract_skills_with_experience(cleaned, reference_date=ref)
+        by_skill = {s["skill"]: s for s in enriched}
+
+        # Aerial Sensing Software Engineer (Part-time), June 2026 - Dec 2026 = 7 inclusive months = 0.58 yrs
+        assert by_skill["Machine Learning"]["experience_years"] == 0.58
+        assert by_skill["Machine Learning"]["experience_source"] == "employment_section"
+        assert by_skill["Microservices"]["experience_years"] == 0.58
+
+        # IEEE Computer Society Bangalore - Mentor (Apr 2026 - Sep 2026) must NOT add 0.5 yrs or inflate ML to 0.75 yrs
+        if "Git" in by_skill:
+            assert by_skill["Git"]["experience_years"] is None
+
+    def test_ocr_bullet_date_separator_and_spaced_email_in_pdf_extraction(self, isolated_client):
+        pdf_lines = [
+            "Manas Ajaykumar Choksi",
+            "rhoksirnanns22 I 2@gmail .corn",
+            "PROFILE +91 9586673394 linkedin.com/manas-choksi",
+            "EXPERIENCE",
+            "- Aerial Sensing",
+            "Software Engineer (Part-time) Remote",
+            "Jun 2026 \u2022 Present",
+            "o Paired Al/ML models with Microservices",
+            "- IEEE Computer Society Bangalore -Mentor (IAMPro Internship Program)",
+            "Mentor Remote",
+            "Apr 2026 \u2022 Sep 2026",
+            "o Mentored 3 teams in ML and Python",
+        ]
+        pdf_bytes = _make_minimal_pdf(pdf_lines)
+        with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tf:
+            tf.write(pdf_bytes.read())
+            tmp_pdf = tf.name
+        try:
+            raw = ResumeParser.extract_text(tmp_pdf)
+            cleaned = ResumeParser.clean_text(raw)
+        finally:
+            if os.path.exists(tmp_pdf):
+                os.remove(tmp_pdf)
+
+        assert "Jun 2026 - Present" in cleaned
+        ats_res = ats_scorer.score(cleaned, ["Python", "Machine Learning"], "AI Engineer")
+        assert "email" in ats_res["breakdown"]["contact_info"]["found"]
+        assert "linkedin" in ats_res["breakdown"]["contact_info"]["found"]
+
+        ref = datetime(2026, 12, 31)
+        enriched = skill_extractor.extract_skills_with_experience(cleaned, reference_date=ref)
+        by_skill = {s["skill"]: s for s in enriched}
+        assert by_skill["Machine Learning"]["experience_years"] == 0.58
+        # Mentor-only bullet 'Mentored 3 teams in ML and Python' must not grant Python experience
+        assert by_skill["Python"]["experience_years"] is None
+
+    def test_manual_or_oversized_title_returns_400_instead_of_truncation_crash(self, isolated_client):
+        resp = isolated_client.post(
+            "/api/projects",
+            json={"title": "X" * 260, "description": "Valid description"},
+        )
+        assert resp.status_code == 400
+        assert "255" in resp.get_json()["error"]

@@ -110,6 +110,7 @@ NON_EMP_ROLE_PATTERN = re.compile(
     r'hackathon(?:\s+(?:participant|winner|finalist|team|project))?|'
     r'(?:student|developer\s+student|college|university)\s+club\s+(?:president|lead|member|secretary|coordinator)|'
     r'club\s+(?:president|lead|member|secretary|coordinator)|'
+    r'(?:peer|student|volunteer|program|club|technical|project)?\s*mentor(?:ing)?|mentee|'
     r'extracurricular)\b',
     re.IGNORECASE
 )
@@ -1026,8 +1027,18 @@ class ExperienceExtractor:
             stripped = line.strip()
             if not stripped:
                 continue
+            # Allow a bulleted company/role heading at line start (e.g. '- Aerial Sensing', '- IEEE ...')
+            # while stopping on actual responsibility bullets if any appear before the date.
             if stripped.startswith(('-', '*', '•', '–', '+')) and date_str not in stripped:
-                break
+                inner = re.sub(r'^[\-\*•–+\s]+', '', stripped)
+                if header_lines or re.match(
+                    r'^(?:developed|built|created|designed|implemented|worked|paired|'
+                    r'mentored|guided|managed|led|integrated|architected|automated|'
+                    r'deployed|configured|maintained|analyzed|analysed|improved|reduced)\b',
+                    inner,
+                    re.IGNORECASE,
+                ):
+                    break
             header_lines.append(stripped)
             if date_str in stripped:
                 break
@@ -1045,12 +1056,19 @@ class ExperienceExtractor:
             return False
 
         if NON_EMP_ROLE_PATTERN.search(header_blob):
-            # Strip audience/community qualifiers so phrases like "for Developer Community"
-            # do not override the Student/Campus Ambassador exclusion.
+            # Strip parenthetical/community program qualifiers so phrases like
+            # "(IAMPro Internship Program)" or "for Developer Community" do not trigger
+            # employment overrides on Mentor or Student Ambassador entries.
+            cleaned_header = re.sub(
+                r'\([^)]*\b(?:program|fellowship|cohort|initiative|club|society|chapter|community)\b[^)]*\)',
+                '',
+                header_blob,
+                flags=re.IGNORECASE
+            )
             cleaned_header = re.sub(
                 r'\b(?:for|of)\s+(?:the\s+)?[\w\s\-]*?\b(?:community|club|society|chapter|program|network|developers?)\b',
                 '',
-                header_blob,
+                cleaned_header,
                 flags=re.IGNORECASE
             )
             if INDEPENDENT_EMP_ROLE_PATTERN.search(cleaned_header):
@@ -1137,10 +1155,32 @@ class ExperienceExtractor:
             if blank_idx is not None:
                 job_start_lines.append(blank_idx)
             else:
+                def _is_resp_bullet(line_text: str, idx: int) -> bool:
+                    st = line_text.strip()
+                    if re.match(r'^o[ \t]+[A-Z]', st):
+                        return True
+                    if st.startswith(('-', '*', '•', '–', '+')):
+                        # A '- Company / Org' line within 2 lines above the next job's date
+                        # belongs to the next job unless it starts with a past-tense verb.
+                        inner = re.sub(r'^[\-\*•–+\s]+', '', st)
+                        if (
+                            (curr_dm_line - idx) <= 2
+                            and len(inner.split()) <= 10
+                            and not re.match(
+                                r'^(?:developed|built|created|designed|implemented|worked|paired|'
+                                r'mentored|guided|managed|led|integrated|architected|automated|'
+                                r'deployed|configured|maintained|analyzed|analysed|improved|reduced)\b',
+                                inner,
+                                re.IGNORECASE,
+                            )
+                        ):
+                            return False
+                        return True
+                    return False
+
                 boundary_idx = curr_dm_line
                 for l_idx in range(curr_dm_line - 1, prev_dm_line, -1):
-                    stripped = lines[l_idx].strip()
-                    if stripped.startswith(('-', '*', '•', '–', '+')):
+                    if _is_resp_bullet(lines[l_idx], l_idx):
                         boundary_idx = l_idx + 1
                         break
                     else:

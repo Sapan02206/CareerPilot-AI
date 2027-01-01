@@ -71,6 +71,20 @@ class ResumeParser:
         # Normalize Unicode dashes/minus to ASCII hyphen for consistent date & range parsing
         text = re.sub(r'[\u2013\u2014\u2212]', '-', text)
 
+        # Preserve bullet dots when OCR/PDF extraction turns a date-range dash into '•' / '·'
+        _date_tok = (
+            r'(?:(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|'
+            r'Jul(?:y)?|Aug(?:ust)?|Sep(?:t(?:ember)?)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)'
+            r'\.?,?\s+(?:19|20)\d{2}|\d{1,2}[\/\-](?:19|20)\d{2}|(?:19|20)\d{2}[\/\-]\d{1,2}|(?:19|20)\d{2})'
+        )
+        _end_tok = rf'(?:{_date_tok}|present|current|now|till\s+date|to\s+date|ongoing)'
+        text = re.sub(
+            rf'({_date_tok})[ \t]*[•·▪◦‣⦾⦿●○■□]+[ \t]*({_end_tok})\b',
+            r'\1 - \2',
+            text,
+            flags=re.IGNORECASE,
+        )
+
         # Normalize common PDF/DOCX/Markdown line-start bullet markers to '- '
         text = re.sub(r'(?m)^[ \t]*(?:[•·▪◦‣⦾⦿●○■□►▸➤➢]+|\*)[ \t]+', '- ', text)
         text = re.sub(r'(?m)^[ \t]*[•·▪◦‣⦾⦿●○■□►▸➤➢]+[ \t]*', '- ', text)

@@ -111,9 +111,20 @@ NON_PROJECT_HEADERS: List[str] = [
     "skills",
     "key achievements",
     "achievements & awards",
+    "achievements and awards",
     "achievements",
+    "honors and awards",
+    "honors & awards",
+    "awards and honors",
+    "awards & honors",
+    "honors & recognition",
+    "honors and recognition",
     "awards",
     "honors",
+    "scholarships",
+    "patents",
+    "relevant coursework",
+    "coursework",
     "leadership & communication",
     "leadership and communication",
     "professional summary",
@@ -179,7 +190,38 @@ REPO_HOST_REGEX = re.compile(r"(?:github\.com|gitlab\.com|bitbucket\.org)/", re.
 NON_PROJECT_ENTRY_REGEX = re.compile(
     r"\b(?:student\s+ambassador|campus\s+ambassador|brand\s+ambassador|"
     r"bachelor\s+of|master\s+of|b\.?tech|m\.?tech|b\.?sc|m\.?sc|cgpa|gpa|"
-    r"certified\s+(?:in|by)|aws\s+certified|coursera\s+certificate)\b",
+    r"certified\s+(?:in|by)|aws\s+certified|coursera\s+certificate|"
+    r"honors\s+(?:and|&)\s+awards|awards\s+(?:and|&)\s+honors)\b",
+    re.IGNORECASE,
+)
+
+AWARD_OR_EVENT_LINE_REGEX = re.compile(
+    r"^(?:won\b|secured\b|awarded\b|achieved\b|placed\s+(?:\d|first|second|third)|"
+    r"runner[- ]?up\b|\d+(?:st|nd|rd|th)\s+(?:place|position|prize|runner[- ]?up)\b|"
+    r"best\s+.{0,40}\baward\b|honors\s+(?:and|&)\s+awards\b|"
+    r"hackathon\s+at\b|"
+    r"(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|"
+    r"jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)"
+    r"\s+\d{1,2}\s*[-–—]\s*\d{1,2}\b)",
+    re.IGNORECASE,
+)
+
+TRAILING_LANG_TAG_REGEX = re.compile(
+    r"\s*\(\s*(?:python|go|golang|javascript|typescript|java|c\+\+|c#|rust|ruby|php|swift|kotlin)\s*\)\s*$",
+    re.IGNORECASE,
+)
+
+ENTRY_HEADER_COLON_REGEX = re.compile(
+    r"^(?P<head>[^:\n]{2,140}):(?:\s*(?P<tail>.*))?$"
+)
+
+ACTION_BULLET_START_REGEX = re.compile(
+    r"^(?:built|developed|designed|implemented|created|managed|integrated|"
+    r"automated|deployed|configured|engineered|architected|maintained|"
+    r"optimized|optimised|improved|reduced|increased|added|supported|"
+    r"used|utilized|utilised|handles|allows|enables|provides|features|"
+    r"includes|responsible|worked|structured|version\s+controlled|tools\s+using|"
+    r"won|secured|awarded|achieved|mentored|guided|led|paired)\b",
     re.IGNORECASE,
 )
 
@@ -412,10 +454,37 @@ class ResumeProjectExtractor:
         def looks_like_bullet(s: str) -> bool:
             return s.startswith(("- ", "* ", "• ", "– ")) or s in ("-", "*")
 
+        def is_project_entry_bullet(s: str) -> bool:
+            """Return True when a bullet itself begins a new top-level project ('- Name (Tech): desc')."""
+            if not looks_like_bullet(s):
+                return False
+            inner = re.sub(r"^(?:[-*•–]+)\s*", "", s).strip()
+            if not inner or SUB_LABEL_REGEX.match(inner):
+                return False
+            if NON_PROJECT_ENTRY_REGEX.search(inner) or AWARD_OR_EVENT_LINE_REGEX.match(inner):
+                return False
+            if re.match(r"^(?:https?://|github\.com/|www\.)", inner, re.IGNORECASE):
+                return False
+            m_col = ENTRY_HEADER_COLON_REGEX.match(inner)
+            if not m_col:
+                return False
+            head = m_col.group("head").strip()
+            if not head or len(head.split()) > 16 or head.endswith("."):
+                return False
+            if ACTION_BULLET_START_REGEX.match(head):
+                return False
+            if re.match(r"^(?:https?|ftp|mailto)$", head, re.IGNORECASE):
+                return False
+            return True
+
         def looks_like_new_title(s: str) -> bool:
+            if is_project_entry_bullet(s):
+                return True
             if looks_like_bullet(s) or SUB_LABEL_REGEX.match(s):
                 return False
             if re.match(r"^(?:https?://|github\.com/|www\.)", s, re.IGNORECASE):
+                return False
+            if AWARD_OR_EVENT_LINE_REGEX.match(s):
                 return False
             if s and s[0].islower():
                 return False
@@ -428,7 +497,7 @@ class ResumeProjectExtractor:
                 r"automated|deployed|configured|engineered|architected|maintained|"
                 r"optimized|optimised|improved|reduced|increased|added|supported|"
                 r"used|utilized|utilised|handles|allows|enables|provides|features|"
-                r"includes|responsible|worked|this|it|the)\b",
+                r"includes|responsible|worked|won|secured|awarded|this|it|the)\b",
                 s,
                 re.IGNORECASE,
             ):
@@ -469,13 +538,28 @@ class ResumeProjectExtractor:
                 continue
 
             is_bullet = looks_like_bullet(stripped)
+            is_entry_bullet = is_project_entry_bullet(stripped)
             is_sub = bool(SUB_LABEL_REGEX.match(stripped))
             prev_line = current[-1]
 
-            # Continuation of wrapped bullet line
+            # Start a new block whenever a top-level bulleted project header appears
+            if is_entry_bullet:
+                blocks.append(current)
+                current = [stripped]
+                saw_blank = False
+                continue
+
+            # If current[0] is a top-level bulleted project entry, wrapped non-bullet lines are body/description
+            if len(current) == 1 and is_project_entry_bullet(current[0]) and not is_bullet:
+                current.append(stripped)
+                saw_blank = False
+                continue
+
+            # Continuation of wrapped detail bullet line (only when prev_line is a detail bullet, not header)
             if (
                 not saw_blank
                 and looks_like_bullet(prev_line)
+                and not is_project_entry_bullet(prev_line)
                 and not is_bullet
                 and not is_sub
                 and stripped
@@ -661,10 +745,42 @@ class ResumeProjectExtractor:
         # 2. Extract category
         category = self._detect_category(block_lines[0], full_text, default_category)
 
-        # 3. Clean title from first line
-        raw_title = block_lines[0]
-        title = self._clean_title(raw_title)
+        # 3. Split optional inline description after header colon ("Project (Tech): description...")
+        raw_title_line = block_lines[0]
+        inline_desc = ""
+        header_candidate = re.sub(r"^(?:[-*•–]\s+|\d+[\.\)]\s+)", "", raw_title_line).strip()
+        if (
+            not SUB_LABEL_REGEX.match(header_candidate)
+            and not re.match(r"^project(?:\s+\d+)?\s*:", header_candidate, re.IGNORECASE)
+        ):
+            m_col = ENTRY_HEADER_COLON_REGEX.match(header_candidate)
+            if m_col:
+                head_part = m_col.group("head").strip()
+                tail_part = (m_col.group("tail") or "").strip()
+                if (
+                    head_part
+                    and not re.match(r"^(?:https?|ftp|mailto)$", head_part, re.IGNORECASE)
+                    and len(head_part.split()) <= 16
+                    and not head_part.endswith(".")
+                ):
+                    raw_title_line = head_part
+                    inline_desc = tail_part
+
+        title = self._clean_title(raw_title_line)
         if not title or len(title) < 2:
+            return None
+
+        # Reject non-project headings, award lines, pure date spans, or single-token city labels
+        norm_title = normalize_project_title(title)
+        if (
+            norm_title in self._non_proj_set
+            or AWARD_OR_EVENT_LINE_REGEX.match(title)
+            or DATE_TAG_REGEX.fullmatch(f"({title})")
+        ):
+            return None
+        if len(title.split()) == 1 and re.search(
+            r"^\s*(?:won|secured|awarded)\b", "\n".join(block_lines[1:]), re.IGNORECASE
+        ):
             return None
 
         # 4. Clean text for skill extraction (strip URLs and labeled link prefixes like "GitHub: https://...")
@@ -673,12 +789,17 @@ class ResumeProjectExtractor:
         if skill_extractor is not None and skills_text:
             skills_used = skill_extractor.extract_skills(skills_text)
 
-        description = self._extract_description(block_lines[1:])
+        body_for_desc = ([inline_desc] if inline_desc else []) + block_lines[1:]
+        description = self._extract_description(body_for_desc)
 
         has_explicit_tag = bool(
-            re.search(r"\b(?:personal|academic|professional|client)\s+project\b", raw_title, re.IGNORECASE)
+            re.search(r"\b(?:personal|academic|professional|client)\s+project\b", block_lines[0], re.IGNORECASE)
         )
         if not description and not skills_used and not project_url and not has_explicit_tag:
+            return None
+
+        # Guard against award/hackathon prose slipping through without genuine project evidence
+        if re.match(r"^(?:won|secured|awarded|achieved)\b", description, re.IGNORECASE) and not skills_used and not has_explicit_tag:
             return None
 
         norm_id = hashlib.sha256(normalize_project_title(title).encode("utf-8")).hexdigest()[:12]
@@ -788,11 +909,13 @@ class ResumeProjectExtractor:
         )
         # Remove inline Tech Stack suffix if placed after a pipe or "Tech Stack:" on title line
         t = re.sub(r"\s+(?:tech\s*stack|technologies|built\s+with)\s*:.*$", "", t, flags=re.IGNORECASE)
+        # Strip concise single-language parenthetical tags like "(Go)", "(Python)", "(TypeScript)", "(JavaScript)"
+        t = TRAILING_LANG_TAG_REGEX.sub("", t).strip()
         # Clean stray separators at start/end
         t = re.sub(r"[\s\-–—|:]+$", "", t)
         t = re.sub(r"^[\s\-–—|:]+", "", t)
         t = re.sub(r"\s{2,}", " ", t).strip()
-        if t.isupper():
+        if t.isupper() and len(t.split()) >= 2:
             t = self._smart_title_case(t)
         return t
 

@@ -83,9 +83,9 @@ class ATSScorer:
 
     # Contact info patterns
     CONTACT_PATTERNS = {
-        "email":   r"[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}",
+        "email":   r"[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\s*\.\s*[a-zA-Z]{2,}",
         "phone":   r"(?:\+?\d[\d\s\-\(\)]{8,}\d)",
-        "linkedin":r"linkedin\.com\/in\/[\w\-]+",
+        "linkedin":r"linkedin\s*\.\s*com\/(?:in\/)?(?!company\b|jobs\b|school\b|learning\b)[\w\-]+",
         "github":  r"github\.com\/[\w\-]+",
         "website": r"https?://[\w\-\.]+\.[a-z]{2,}",
     }
